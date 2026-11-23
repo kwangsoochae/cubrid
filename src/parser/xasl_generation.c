@@ -23658,7 +23658,7 @@ pt_fill_remote_dml_sink (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * usin
 
   /* remote_key_col / remote_op stay as the freshly allocated node left them, NULL: a statement that sends
    * no WHERE keeps them so, and the DELETE and UPDATE builders set them when theirs does.
-   * remote_key_cast_type stays NULL the same way. */
+   * remote_key_cast_type and remote_extra_where stay NULL the same way. */
 }
 
 /*
@@ -24231,22 +24231,95 @@ pt_dblink_dml_key_cast_type (PARSER_CONTEXT * parser, PT_NODE * key, PT_NODE * v
 }
 
 /*
+ * pt_dblink_dml_print_extra_where () - Print the conditions a sink's WHERE holds beside its driving
+ *   predicate, joined by AND.
+ *   return: the text so far, NULL when there is none
+ *   parser(in): parser context
+ *   cond(in): the WHERE, a list of predicates or a tree of AND
+ *   target(in): the target spec
+ *   driving(in): the driving predicate, which is skipped
+ *   text(in): the text so far
+ *   error(out): set when a condition cannot go to the remote, or cannot be printed
+ *
+ * Note: Each condition is checked again, as the semantic check judged the tree before type
+ *   checking. One that changed since must not be printed into the remote statement. It goes in
+ *   parentheses, as it may be an OR.
+ */
+static char *
+pt_dblink_dml_print_extra_where (PARSER_CONTEXT * parser, PT_NODE * cond, PT_NODE * target, PT_NODE * driving,
+				 char *text, bool * error)
+{
+  PT_NODE *save_next;
+  unsigned int save_custom_print;
+  char *piece;
+
+  for (; cond != NULL && !*error; cond = cond->next)
+    {
+      if (cond->node_type == PT_EXPR && cond->info.expr.op == PT_AND)
+	{
+	  text = pt_dblink_dml_print_extra_where (parser, cond->info.expr.arg1, target, driving, text, error);
+	  text = pt_dblink_dml_print_extra_where (parser, cond->info.expr.arg2, target, driving, text, error);
+	  continue;
+	}
+
+      if (cond == driving)
+	{
+	  continue;
+	}
+
+      if (!pt_dblink_dml_is_remote_pred (cond, target))
+	{
+	  *error = true;
+	  break;
+	}
+
+      /* the payload flags of the SET text, for the same reason.
+       * See pt_to_update_xasl_remote_subquery (). */
+      save_next = cond->next;
+      cond->next = NULL;
+      save_custom_print = parser->custom_print;
+      parser->custom_print |=
+	PT_PRINT_SUPPRESS_SERVER_NAME | PT_PRINT_SUPPRESS_SERIAL_CONV | PT_PRINT_NO_HOST_VAR_INDEX |
+	PT_PRINT_SUPPRESS_FOR_DBLINK | PT_SUPPRESS_RESOLVED;
+      piece = parser_print_tree (parser, cond);
+      parser->custom_print = save_custom_print;
+      cond->next = save_next;
+
+      if (piece == NULL)
+	{
+	  *error = true;
+	  break;
+	}
+
+      text = pt_append_string (parser, text, (text != NULL) ? " AND (" : "(");
+      text = pt_append_string (parser, text, piece);
+      text = pt_append_string (parser, text, ")");
+    }
+
+  return text;
+}
+
+/*
  * pt_dblink_dml_xasl_where () - Translate a sink's WHERE predicate into the three pieces the remote
  *   statement needs: the key column, the comparison operator as SQL text, and the local subquery whose
  *   values the sink binds one at a time. The DELETE and UPDATE sink builders ask this of the same shape,
  *   so they ask it here; stmt is the statement word the messages carry.
  *   return: true on success, false with the error set
  *   cond(in)     : the WHERE predicate the parser gate admitted
+ *   target(in)   : the target spec
  *   key_col(out) : remote target column on the left-hand side
  *   op_sql(out)  : the operator the remote statement gets
  *   key_cast(out): the type the value is cast to on the remote, NULL to send it bare
+ *   extra_where(out): the conditions the remote computes beside the key predicate, NULL when none
  *   subq(out)    : the local subquery feeding the values
  */
 static bool
-pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *stmt, const char **key_col,
-			  const char **op_sql, const char **key_cast, PT_NODE ** subq)
+pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, PT_NODE * target, const char *stmt,
+			  const char **key_col, const char **op_sql, const char **key_cast, char **extra_where,
+			  PT_NODE ** subq)
 {
-  PT_NODE *arg1, *arg2, *key = NULL;
+  PT_NODE *arg1, *arg2, *key = NULL, *where = cond;
+  bool extra_error = false;
   char errmsg[256];
 
   assert (cond != NULL && cond->node_type == PT_EXPR);
@@ -24254,14 +24327,21 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
   *key_col = NULL;
   *op_sql = NULL;
   *key_cast = NULL;
+  *extra_where = NULL;
   *subq = NULL;
 
-  /* Only the first predicate is translated below, so a second would be dropped without a diagnostic. The
-   * gate admits one, but rewrites between there and here can append (LIMIT becomes inst_num() <= n). Reject
-   * so a future appender surfaces as an error instead of a silently unenforced condition. */
-  if (cond->next != NULL)
+  /* Only the driving predicate is translated below. Every other predicate goes out as text, so one that
+   * cannot would be dropped without a diagnostic. The semantic check admits none, but rewrites between
+   * there and here can append (LIMIT becomes inst_num() <= n). Reject so a future appender surfaces as an
+   * error instead of a silently unenforced condition. */
+  cond = pt_dblink_dml_driving_pred (where, target);
+  if (cond != NULL)
     {
-      snprintf (errmsg, sizeof (errmsg), "remote %s subquery: only a single WHERE predicate is supported", stmt);
+      *extra_where = pt_dblink_dml_print_extra_where (parser, where, target, cond, NULL, &extra_error);
+    }
+  if (cond == NULL || extra_error)
+    {
+      snprintf (errmsg, sizeof (errmsg), "remote %s subquery: a WHERE predicate cannot be sent to the remote", stmt);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
       return false;
     }
@@ -24366,13 +24446,15 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *cond;
   const char *op_sql = NULL;
   const char *key_col = NULL, *key_cast = NULL;
+  char *extra_where = NULL;
 
   assert (parser != NULL && statement != NULL);
 
   from = statement->info.delete_.spec;
   cond = statement->info.delete_.search_cond;
 
-  if (!pt_dblink_dml_xasl_where (parser, cond, "DELETE", &key_col, &op_sql, &key_cast, &aptr_statement))
+  if (!pt_dblink_dml_xasl_where (parser, cond, from, "DELETE", &key_col, &op_sql, &key_cast, &extra_where,
+				 &aptr_statement))
     {
       return NULL;
     }
@@ -24409,6 +24491,7 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   del->sink.remote_key_col = pt_append_string (parser, NULL, key_col);
   del->sink.remote_op = pt_append_string (parser, NULL, op_sql);
   del->sink.remote_key_cast_type = (char *) key_cast;
+  del->sink.remote_extra_where = extra_where;
   if (del->sink.table_name == NULL || del->sink.remote_key_col == NULL || del->sink.remote_op == NULL
       || pt_has_error (parser))
     {
@@ -24445,10 +24528,10 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   XASL_NODE *xasl = NULL, *set_aptr = NULL, *chain_tail = NULL;
   UPDATE_PROC_NODE *upd = NULL;
   PT_NODE *from = NULL;
-  PT_NODE *cond, *driving_subq = NULL;
+  PT_NODE *cond, *driving_subq = NULL, *driving_pred;
   PT_ASSIGNMENTS_HELPER ea;
   const char *op_sql = NULL, *key_col = NULL, *key_cast = NULL;
-  char *set_text = NULL, *piece = NULL;
+  char *set_text = NULL, *piece = NULL, *extra_where = NULL;
   unsigned int save_custom_print;
   int num_set_binds = 0;
 
@@ -24458,7 +24541,9 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   cond = statement->info.update.search_cond;
 
   /* the WHERE, when the statement has one: its key column, operator and driving subquery */
-  if (cond != NULL && !pt_dblink_dml_xasl_where (parser, cond, "UPDATE", &key_col, &op_sql, &key_cast, &driving_subq))
+  if (cond != NULL
+      && !pt_dblink_dml_xasl_where (parser, cond, from, "UPDATE", &key_col, &op_sql, &key_cast, &extra_where,
+				    &driving_subq))
     {
       return NULL;
     }
@@ -24472,8 +24557,10 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   /* The IN / = ANY driving values were made distinct in the semantic check (pt_dblink_update_fold_driving_values),
    * ahead of the subquery cache prepare. */
-  assert (driving_subq == NULL || !(cond->info.expr.op == PT_IS_IN || cond->info.expr.op == PT_EQ_SOME)
+  driving_pred = (driving_subq != NULL) ? pt_dblink_dml_driving_pred (cond, from) : NULL;
+  assert (driving_pred == NULL || !(driving_pred->info.expr.op == PT_IS_IN || driving_pred->info.expr.op == PT_EQ_SOME)
 	  || driving_subq->info.query.all_distinct == PT_DISTINCT);
+  (void) driving_pred;
 
   /* With a WHERE, the driving subquery feeds the list-file the sink scans, and pt_make_aptr_parent_node
    * builds that scan. Without one the sink sends a single statement, so there is nothing to scan. */
@@ -24611,6 +24698,7 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
       upd->sink.remote_key_col = pt_append_string (parser, NULL, key_col);
       upd->sink.remote_op = pt_append_string (parser, NULL, op_sql);
       upd->sink.remote_key_cast_type = (char *) key_cast;
+      upd->sink.remote_extra_where = extra_where;
     }
   upd->remote_set_text = set_text;
   upd->remote_num_set_binds = num_set_binds;

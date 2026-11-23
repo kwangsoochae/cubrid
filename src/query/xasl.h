@@ -427,6 +427,8 @@ struct remote_dml_sink
   char *remote_op;		/* comparison operator pushed to the remote WHERE, NULL together with remote_key_col */
   char *remote_key_cast_type;	/* type name the per-row value is cast to before the remote compares it, NULL to
 				 * send it bare. A gateway remote ignores it. */
+  char *remote_extra_where;	/* conditions the remote computes beside the key predicate, joined to it by AND.
+				 * NULL when there is none */
   char *remote_using_index;	/* the statement's USING INDEX clause, sent as written, NULL when there is none */
 };
 

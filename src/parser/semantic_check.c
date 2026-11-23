@@ -13209,6 +13209,122 @@ pt_dblink_dml_pred_targets_can_overlap (PT_NODE * cond)
 }
 
 /*
+ * pt_dblink_dml_is_remote_pred () - Tell whether a WHERE condition of a remote DELETE or UPDATE
+ *   sink can go to the remote as text.
+ *   return: true if so
+ *   pred(in): a condition, resolved
+ *   target(in): the target spec
+ *
+ * Note: The remote evaluates it on each row the driving predicate picks. So it reads nothing but
+ *   the target and literals. A comparison and IS [NOT] NULL are taken, joined by AND, OR and NOT.
+ *   Each of them reads the same on a gateway remote. The condition goes as text. It is never
+ *   evaluated here and bound as one value, as the vendors spell true and false differently.
+ */
+bool
+pt_dblink_dml_is_remote_pred (PT_NODE * pred, PT_NODE * target)
+{
+  if (pred == NULL || pred->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  switch (pred->info.expr.op)
+    {
+    case PT_AND:
+    case PT_OR:
+      return pt_dblink_dml_is_remote_pred (pred->info.expr.arg1, target)
+	&& pt_dblink_dml_is_remote_pred (pred->info.expr.arg2, target);
+
+    case PT_NOT:
+      return pt_dblink_dml_is_remote_pred (pred->info.expr.arg1, target);
+
+    case PT_IS_NULL:
+    case PT_IS_NOT_NULL:
+      return pt_dblink_dml_classify_value (pred->info.expr.arg1, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT;
+
+    case PT_EQ:
+    case PT_NE:
+    case PT_LT:
+    case PT_LE:
+    case PT_GT:
+    case PT_GE:
+      return pt_dblink_dml_classify_value (pred->info.expr.arg1, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT
+	&& pt_dblink_dml_classify_value (pred->info.expr.arg2, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT;
+
+    default:
+      return false;
+    }
+}
+
+/* what pt_dblink_dml_split_where () finds in the WHERE of a remote DELETE or UPDATE sink */
+typedef struct
+{
+  PT_NODE *driving;		/* the first predicate over a subquery the sink can push */
+  PT_NODE *first;		/* the first predicate of any kind */
+  int num_driving;		/* how many such predicates over a subquery */
+  int num_unsendable;		/* how many of the rest cannot go to the remote as text */
+  int num_preds;		/* how many predicates in all */
+} PT_DBLINK_DML_WHERE;
+
+/*
+ * pt_dblink_dml_split_where () - Sort the predicates of a WHERE into the driving predicate and the
+ *   conditions sent beside it.
+ *   return: none
+ *   cond(in): the WHERE, a list of predicates or a tree of AND
+ *   target(in): the target spec
+ *   where(in/out): what was found so far
+ */
+static void
+pt_dblink_dml_split_where (PT_NODE * cond, PT_NODE * target, PT_DBLINK_DML_WHERE * where)
+{
+  for (; cond != NULL; cond = cond->next)
+    {
+      if (cond->node_type == PT_EXPR && cond->info.expr.op == PT_AND)
+	{
+	  pt_dblink_dml_split_where (cond->info.expr.arg1, target, where);
+	  pt_dblink_dml_split_where (cond->info.expr.arg2, target, where);
+	  continue;
+	}
+
+      where->num_preds++;
+      if (where->first == NULL)
+	{
+	  where->first = cond;
+	}
+
+      if (pt_dblink_dml_is_subquery_pred (cond))
+	{
+	  where->num_driving++;
+	  if (where->driving == NULL)
+	    {
+	      where->driving = cond;
+	    }
+	}
+      else if (!pt_dblink_dml_is_remote_pred (cond, target))
+	{
+	  where->num_unsendable++;
+	}
+    }
+}
+
+/*
+ * pt_dblink_dml_driving_pred () - Find the driving predicate in the WHERE of a remote DELETE or
+ *   UPDATE sink.
+ *   return: the predicate, or NULL when the WHERE holds none, or more than one
+ *   cond(in): the WHERE, a list of predicates or a tree of AND
+ *   target(in): the target spec
+ */
+PT_NODE *
+pt_dblink_dml_driving_pred (PT_NODE * cond, PT_NODE * target)
+{
+  PT_DBLINK_DML_WHERE where = { NULL, NULL, 0, 0, 0 };
+
+  pt_dblink_dml_split_where (cond, target, &where);
+
+  return (where.num_driving == 1) ? where.driving : NULL;
+}
+
+/*
  * pt_dblink_dml_check_odku () - Tell whether every ON DUPLICATE KEY UPDATE assignment of a remote
  *   INSERT ... SELECT can go to the remote.
  *   return: true if so
@@ -13328,8 +13444,9 @@ pt_dblink_dml_cte_ref (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
  *
  * Note: The gate chose the sink before name resolution, by what the statement reads. The shape is
  *   judged here, where a name is told by the spec it was resolved to.
- *   A DELETE needs a single WHERE predicate, <target column> <op> (subquery). An UPDATE takes that
- *   predicate or no WHERE. Each SET value of it is a bare subquery or text the remote computes, and
+ *   A DELETE needs one driving predicate in its WHERE, <target column> <op> (subquery). An UPDATE
+ *   takes that predicate or no WHERE. Beside it the WHERE may hold conditions the remote computes.
+ *   Each SET value of it is a bare subquery or text the remote computes, and
  *   the SET leaves the column of an IN or = ANY predicate alone. A row one statement writes could
  *   otherwise match the key of a later statement and be updated again.
  */
@@ -13337,6 +13454,7 @@ static bool
 pt_dblink_dml_check_sink (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * target)
 {
   PT_NODE *cond, *with, *key = NULL;
+  PT_DBLINK_DML_WHERE where = { NULL, NULL, 0, 0, 0 };
   PT_ASSIGNMENTS_HELPER ea;
   const char *dml, *accepted = NULL;
   bool driving_pred, other_op, has_local = false;
@@ -13378,10 +13496,13 @@ pt_dblink_dml_check_sink (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * tar
 	}
     }
 
-  driving_pred = (cond != NULL && cond->next == NULL && pt_dblink_dml_is_subquery_pred (cond));
+  /* The WHERE is one driving predicate, and conditions the remote computes beside it. */
+  pt_dblink_dml_split_where (cond, target, &where);
+  driving_pred = (where.num_driving == 1);
+  cond = driving_pred ? where.driving : cond;
   /* a single predicate over a subquery, through an operator the sink does not push */
-  other_op = (!driving_pred && cond != NULL && cond->next == NULL && cond->node_type == PT_EXPR
-	      && cond->info.expr.arg2 != NULL && PT_IS_QUERY (cond->info.expr.arg2));
+  other_op = (where.num_preds == 1 && where.num_driving == 0 && where.first->node_type == PT_EXPR
+	      && where.first->info.expr.arg2 != NULL && PT_IS_QUERY (where.first->info.expr.arg2));
   if (driving_pred)
     {
       key = cond->info.expr.arg1;
@@ -13403,6 +13524,15 @@ pt_dblink_dml_check_sink (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * tar
 	{
 	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery supports only a column of a "
 		    "type DBLink can read on the left of the WHERE subquery predicate", dml);
+	  PT_ERRORc (parser, target, errmsg);
+	  return false;
+	}
+
+      if (where.num_unsendable > 0)
+	{
+	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery supports only conditions the "
+		    "remote computes beside the WHERE subquery predicate: comparisons and IS [NOT] NULL over the "
+		    "target's columns and literals, joined by AND, OR and NOT", dml);
 	  PT_ERRORc (parser, target, errmsg);
 	  return false;
 	}
@@ -13485,8 +13615,8 @@ pt_dblink_dml_check_sink (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * tar
  *   node(in/out): the INSERT, the DELETE or the UPDATE, resolved and checked
  *
  * Note: The local subqueries are translated, since nothing else translates them. The driving
- *   subquery is the right side of the single WHERE predicate. An UPDATE holds one more per SET
- *   assignment. The values of an UPDATE's IN / = ANY driving subquery are made distinct.
+ *   subquery is the right side of the driving predicate of the WHERE. An UPDATE holds one more
+ *   per SET assignment. The values of an UPDATE's IN / = ANY driving subquery are made distinct.
  */
 static void
 pt_dblink_dml_sink_finish (PARSER_CONTEXT * parser, PT_NODE * node)
@@ -13503,8 +13633,8 @@ pt_dblink_dml_sink_finish (PARSER_CONTEXT * parser, PT_NODE * node)
   target = (node->node_type == PT_DELETE) ? node->info.delete_.spec : node->info.update.spec;
   cond = (node->node_type == PT_DELETE) ? node->info.delete_.search_cond : node->info.update.search_cond;
 
-  if (cond != NULL && cond->next == NULL && cond->node_type == PT_EXPR && cond->info.expr.arg2 != NULL
-      && PT_IS_QUERY (cond->info.expr.arg2))
+  cond = pt_dblink_dml_driving_pred (cond, target);
+  if (cond != NULL)
     {
       subq = pt_dblink_dml_sink_subq (parser, node, target, cond->info.expr.arg2, "WHERE");
       if (subq != NULL && node->node_type == PT_UPDATE

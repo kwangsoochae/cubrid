@@ -1894,6 +1894,7 @@ dblink_dml_key_bind_expr (const char *errctx, const char *cast_type, char *buf, 
  *   op(in)         : comparison operator SQL text ("=", "<>", "<", ">", "<=", ">=")
  *   cast_type(in)  : CUBRID type name to restore on the pushed value ("... <op> CAST(? AS <cast_type>)"), or
  *                    NULL to push the bare placeholder. Decided when the plan is built.
+ *   extra_where(in): conditions joined to the key predicate by AND, NULL when there is none
  *   using_index(in): the statement's USING INDEX clause as written, NULL when there is none
  *   sql_out(out)   : set to the built SQL text on success
  *
@@ -1907,12 +1908,13 @@ dblink_dml_key_bind_expr (const char *errctx, const char *cast_type, char *buf, 
  */
 static int
 dblink_dml_build_delete_sql (THREAD_ENTRY * thread_p, const char *table_name, const char *key_col, const char *op,
-			     const char *cast_type, const char *using_index, char **sql_out)
+			     const char *cast_type, const char *extra_where, const char *using_index, char **sql_out)
 {
   int ret, remaining;
   char *sql;
   size_t sql_len;
   char bind_expr[64];
+  bool has_extra = (extra_where != NULL && extra_where[0] != '\0');
 
   *sql_out = NULL;
 
@@ -1934,7 +1936,8 @@ dblink_dml_build_delete_sql (THREAD_ENTRY * thread_p, const char *table_name, co
       return ret;
     }
 
-  sql_len = strlen (table_name) + strlen (key_col) + strlen (op) + strlen (bind_expr) + strlen (using_index) + 64;
+  sql_len = (strlen (table_name) + strlen (key_col) + strlen (op) + strlen (bind_expr)
+	     + (has_extra ? strlen (extra_where) : 0) + strlen (using_index) + 64);
   sql = (char *) db_private_alloc (thread_p, sql_len);
   if (sql == NULL)
     {
@@ -1943,8 +1946,8 @@ dblink_dml_build_delete_sql (THREAD_ENTRY * thread_p, const char *table_name, co
     }
 
   remaining = (int) sql_len;
-  ret = snprintf (sql, remaining, "/* DBLINK DELETE */ DELETE FROM %s WHERE %s %s %s%s", table_name, key_col, op,
-		  bind_expr, using_index);
+  ret = snprintf (sql, remaining, "/* DBLINK DELETE */ DELETE FROM %s WHERE %s %s %s%s%s%s", table_name, key_col, op,
+		  bind_expr, has_extra ? " AND " : "", has_extra ? extra_where : "", using_index);
   if (ret < 0 || ret >= remaining)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DELETE: SQL assembly truncated");
@@ -1968,6 +1971,7 @@ dblink_dml_build_delete_sql (THREAD_ENTRY * thread_p, const char *table_name, co
  *   key_col(in)    : remote WHERE column, NULL when the statement updates every remote row
  *   op(in)         : comparison operator SQL text, NULL together with key_col
  *   cast_type(in)  : as for the DELETE builder, applied to the WHERE key's placeholder only
+ *   extra_where(in): as for the DELETE builder. It comes with a key, never alone
  *   using_index(in): the statement's USING INDEX clause as written, NULL when there is none
  *   sql_out(out)   : set to the built SQL text on success
  *
@@ -1975,13 +1979,14 @@ dblink_dml_build_delete_sql (THREAD_ENTRY * thread_p, const char *table_name, co
  */
 static int
 dblink_dml_build_update_sql (THREAD_ENTRY * thread_p, const char *table_name, const char *set_text,
-			     const char *key_col, const char *op, const char *cast_type, const char *using_index,
-			     char **sql_out)
+			     const char *key_col, const char *op, const char *cast_type, const char *extra_where,
+			     const char *using_index, char **sql_out)
 {
   int ret, remaining;
   char *sql;
   size_t sql_len;
   bool has_where;
+  bool has_extra = (extra_where != NULL && extra_where[0] != '\0');
   char bind_expr[64] = "";
 
   *sql_out = NULL;
@@ -2006,6 +2011,12 @@ dblink_dml_build_update_sql (THREAD_ENTRY * thread_p, const char *table_name, co
       return ER_DBLINK;
     }
 
+  if (has_extra && !has_where)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote UPDATE: a condition without a WHERE key");
+      return ER_DBLINK;
+    }
+
   if (has_where)
     {
       ret = dblink_dml_key_bind_expr ("remote UPDATE", cast_type, bind_expr, sizeof (bind_expr));
@@ -2016,7 +2027,8 @@ dblink_dml_build_update_sql (THREAD_ENTRY * thread_p, const char *table_name, co
     }
 
   sql_len = (strlen (table_name) + strlen (set_text)
-	     + (has_where ? strlen (key_col) + strlen (op) + strlen (bind_expr) : 0) + strlen (using_index) + 64);
+	     + (has_where ? strlen (key_col) + strlen (op) + strlen (bind_expr) : 0)
+	     + (has_extra ? strlen (extra_where) : 0) + strlen (using_index) + 64);
   sql = (char *) db_private_alloc (thread_p, sql_len);
   if (sql == NULL)
     {
@@ -2027,8 +2039,9 @@ dblink_dml_build_update_sql (THREAD_ENTRY * thread_p, const char *table_name, co
   remaining = (int) sql_len;
   if (has_where)
     {
-      ret = snprintf (sql, remaining, "/* DBLINK UPDATE */ UPDATE %s SET %s WHERE %s %s %s%s", table_name,
-		      set_text, key_col, op, bind_expr, using_index);
+      ret = snprintf (sql, remaining, "/* DBLINK UPDATE */ UPDATE %s SET %s WHERE %s %s %s%s%s%s", table_name,
+		      set_text, key_col, op, bind_expr, has_extra ? " AND " : "", has_extra ? extra_where : "",
+		      using_index);
     }
   else
     {
@@ -2164,12 +2177,13 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
       if (kind == DBLINK_DML_DELETE)
 	{
 	  ret = dblink_dml_build_delete_sql (thread_p, sink->table_name, sink->remote_key_col, sink->remote_op,
-					     cast_type, sink->remote_using_index, &sql);
+					     cast_type, sink->remote_extra_where, sink->remote_using_index, &sql);
 	}
       else
 	{
 	  ret = dblink_dml_build_update_sql (thread_p, sink->table_name, set_text, sink->remote_key_col,
-					     sink->remote_op, cast_type, sink->remote_using_index, &sql);
+					     sink->remote_op, cast_type, sink->remote_extra_where,
+					     sink->remote_using_index, &sql);
 	}
       break;
     default:
