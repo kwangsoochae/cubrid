@@ -13209,6 +13209,83 @@ pt_dblink_dml_pred_targets_can_overlap (PT_NODE * cond)
 }
 
 /*
+ * pt_dblink_dml_reads_column () - Tell whether a value the classifier took as remote text reads a
+ *   column.
+ *   return: true if so
+ *   value(in): a literal, a name, or + - * / over those
+ */
+static bool
+pt_dblink_dml_reads_column (PT_NODE * value)
+{
+  if (value == NULL)
+    {
+      return false;
+    }
+
+  if (value->node_type == PT_EXPR)
+    {
+      return pt_dblink_dml_reads_column (value->info.expr.arg1) || pt_dblink_dml_reads_column (value->info.expr.arg2);
+    }
+
+  return value->node_type == PT_NAME;
+}
+
+/*
+ * pt_dblink_dml_is_remote_list () - Tell whether the list of an IN condition can go to the remote
+ *   as text.
+ *   return: true if so
+ *   list(in): the right side of the IN, resolved
+ *   target(in): the target spec
+ *
+ * Note: The list is a value node while every element is a literal. Name resolution turns it into a
+ *   set function once one is not, a signed number for one. Each element is a literal or + - * /
+ *   over literals, and none is a collection. A list that reads a column stays a set function to
+ *   the end and prints as multiset{...}, which only a CUBRID remote reads. So it is refused.
+ */
+static bool
+pt_dblink_dml_is_remote_list (PT_NODE * list, PT_NODE * target)
+{
+  PT_NODE *elem;
+
+  if (list == NULL)
+    {
+      return false;
+    }
+
+  if (list->node_type == PT_VALUE && PT_IS_COLLECTION_TYPE (list->type_enum))
+    {
+      elem = list->info.value.data_value.set;
+    }
+  else if (list->node_type == PT_FUNCTION
+	   && (list->info.function.function_type == F_SET || list->info.function.function_type == F_MULTISET
+	       || list->info.function.function_type == F_SEQUENCE))
+    {
+      elem = list->info.function.arg_list;
+    }
+  else
+    {
+      return false;
+    }
+
+  if (elem == NULL)
+    {
+      return false;
+    }
+
+  for (; elem != NULL; elem = elem->next)
+    {
+      if (PT_IS_COLLECTION_TYPE (elem->type_enum) || elem->node_type == PT_FUNCTION
+	  || pt_dblink_dml_classify_value (elem, target, NULL) != PT_DBLINK_VALUE_REMOTE_TEXT
+	  || pt_dblink_dml_reads_column (elem))
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
  * pt_dblink_dml_is_remote_pred () - Tell whether a WHERE condition of a remote DELETE or UPDATE
  *   sink can go to the remote as text.
  *   return: true if so
@@ -13216,13 +13293,16 @@ pt_dblink_dml_pred_targets_can_overlap (PT_NODE * cond)
  *   target(in): the target spec
  *
  * Note: The remote evaluates it on each row the driving predicate picks. So it reads nothing but
- *   the target and literals. A comparison and IS [NOT] NULL are taken, joined by AND, OR and NOT.
- *   Each of them reads the same on a gateway remote. The condition goes as text. It is never
- *   evaluated here and bound as one value, as the vendors spell true and false differently.
+ *   the target and literals. A comparison, IS [NOT] NULL, [NOT] BETWEEN and [NOT] IN over a list
+ *   are taken, joined by AND, OR and NOT. Each of them reads the same on a gateway remote. The
+ *   condition goes as text. It is never evaluated here and bound as one value, as the vendors
+ *   spell true and false differently.
  */
 bool
 pt_dblink_dml_is_remote_pred (PT_NODE * pred, PT_NODE * target)
 {
+  PT_NODE *range;
+
   if (pred == NULL || pred->node_type != PT_EXPR)
     {
       return false;
@@ -13250,6 +13330,19 @@ pt_dblink_dml_is_remote_pred (PT_NODE * pred, PT_NODE * target)
     case PT_GE:
       return pt_dblink_dml_classify_value (pred->info.expr.arg1, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT
 	&& pt_dblink_dml_classify_value (pred->info.expr.arg2, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT;
+
+    case PT_BETWEEN:
+    case PT_NOT_BETWEEN:
+      range = pred->info.expr.arg2;
+      return pt_dblink_dml_classify_value (pred->info.expr.arg1, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT
+	&& range != NULL && range->node_type == PT_EXPR && range->info.expr.op == PT_BETWEEN_AND
+	&& pt_dblink_dml_classify_value (range->info.expr.arg1, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT
+	&& pt_dblink_dml_classify_value (range->info.expr.arg2, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT;
+
+    case PT_IS_IN:
+    case PT_IS_NOT_IN:
+      return pt_dblink_dml_classify_value (pred->info.expr.arg1, target, NULL) == PT_DBLINK_VALUE_REMOTE_TEXT
+	&& pt_dblink_dml_is_remote_list (pred->info.expr.arg2, target);
 
     default:
       return false;
@@ -13531,8 +13624,8 @@ pt_dblink_dml_check_sink (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * tar
       if (where.num_unsendable > 0)
 	{
 	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery supports only conditions the "
-		    "remote computes beside the WHERE subquery predicate: comparisons and IS [NOT] NULL over the "
-		    "target's columns and literals, joined by AND, OR and NOT", dml);
+		    "remote computes beside the WHERE subquery predicate: comparisons, IS [NOT] NULL, BETWEEN "
+		    "and IN over a list, on the target's columns and literals, joined by AND, OR and NOT", dml);
 	  PT_ERRORc (parser, target, errmsg);
 	  return false;
 	}
