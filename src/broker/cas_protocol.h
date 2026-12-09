@@ -299,7 +299,8 @@ extern "C"
 				 * QC/X1 query cancel; byte-stream transport (CAS_FC_STREAM_*);
 				 * schema info: attribute IS_INVISIBLE, EXT_DOMAIN, CODESET columns;
 				 * CURSOR_CLOSE accepts multiple srv_h_id values. */
-    CURRENT_PROTOCOL = PROTOCOL_V13
+    PROTOCOL_V14 = 14,		/* BIT and BIT VARYING values carry their bit length */
+    CURRENT_PROTOCOL = PROTOCOL_V14
   };
   typedef enum t_cas_protocol T_CAS_PROTOCOL;
 

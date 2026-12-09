@@ -492,7 +492,7 @@ dblink_bind_dbval_to_param (int conn_handle, int stmt_handle, int param_index, D
   DB_DATE date;
   DB_TIME time;
   T_CCI_DATE cci_date;
-  T_CCI_BIT cci_bit;
+  T_CCI_BITS cci_bits;
   char num_str[NUMERIC_MAX_STRING_SIZE];
   char *json_body = NULL;
   const char *type_name;
@@ -510,11 +510,12 @@ dblink_bind_dbval_to_param (int conn_handle, int stmt_handle, int param_index, D
     {
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
-      a_type = CCI_A_TYPE_BIT;
+      /* By its length in bits: a remote that does not take the bit length reads whole bytes. */
+      a_type = CCI_A_TYPE_BITS;
       u_type = (type == DB_TYPE_BIT) ? CCI_U_TYPE_BIT : CCI_U_TYPE_VARBIT;
-      value = (void *) &cci_bit;
-      cci_bit.buf = (char *) db_get_bit (dbval, &num_size);
-      cci_bit.size = QSTR_NUM_BYTES (num_size);
+      value = (void *) &cci_bits;
+      cci_bits.buf = (char *) db_get_bit (dbval, &num_size);
+      cci_bits.bit_length = num_size;
       break;
     case DB_TYPE_JSON:
       a_type = CCI_A_TYPE_STR;
@@ -1341,7 +1342,7 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
   T_CCI_ERROR err_buf;
   int col_no, col_cnt, ind, error = NO_ERROR;
   T_CCI_U_TYPE utype;
-  T_CCI_BIT bit_val;		/* for bit or varbit type */
+  T_CCI_BITS bit_val;		/* for bit or varbit type */
   T_CCI_DATE date_time;		/* for date or time type */
   T_CCI_DATE_TZ date_time_tz;	/* for date or time with zone */
   void *value;			/* for any other type */
@@ -1460,20 +1461,18 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 
 	case CCI_U_TYPE_BIT:
 	case CCI_U_TYPE_VARBIT:
-	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, type_map[utype], &bit_val, &ind)) < 0)
+	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, CCI_A_TYPE_BITS, &bit_val, &ind)) < 0)
 	    {
 	      goto error_exit;
 	    }
 	  NULL_CHECK (ind);
 	  if (utype == CCI_U_TYPE_BIT)
 	    {
-	      /* bit_val.size * 8 : bit length for the value */
-	      (void) db_make_bit (&cci_value, prec, bit_val.buf, bit_val.size * 8);
+	      (void) db_make_bit (&cci_value, prec, bit_val.buf, bit_val.bit_length);
 	    }
 	  else
 	    {
-	      /* bit_val.size * 8 : bit length for the value */
-	      (void) db_make_varbit (&cci_value, prec, bit_val.buf, bit_val.size * 8);
+	      (void) db_make_varbit (&cci_value, prec, bit_val.buf, bit_val.bit_length);
 	    }
 	  break;
 

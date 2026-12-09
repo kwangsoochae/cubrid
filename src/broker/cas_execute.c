@@ -183,7 +183,7 @@ struct t_attr_table
 extern void set_query_timeout (T_SRV_HANDLE * srv_handle, int query_timeout);
 
 static int netval_to_dbval (void *type, void *value, DB_VALUE * db_val, T_NET_BUF * net_buf, char desired_type,
-			    bool typed_null);
+			    bool typed_null, bool bit_trailer);
 static DB_TYPE netval_null_type (char u_type);
 static DB_DOMAIN *column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_result, int col_idx,
 				 T_BROKER_VERSION client_version);
@@ -192,6 +192,10 @@ static int cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitiv
 		      T_NET_BUF * net_buf);
 static int dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_col_size,
 			     char column_type_flag);
+static int dbval_to_net_buf_ex (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_col_size,
+				char column_type_flag, bool bit_trailer);
+static void add_res_data_bit (T_NET_BUF * net_buf, const char *bit, int size, int bit_unused, unsigned char ext_type,
+			      int *net_size);
 static void dbobj_to_casobj (DB_OBJECT * obj, T_OBJECT * cas_obj);
 static void casobj_to_dbobj (T_OBJECT * cas_obj, DB_OBJECT ** obj);
 static void dblob_to_caslob (DB_VALUE * lob, T_LOB_HANDLE * cas_lob);
@@ -4353,7 +4357,8 @@ make_bind_value (int num_bind, int argc, void **argv, DB_VALUE ** ret_val, T_NET
     {
       type_idx = 2 * i;
       val_idx = 2 * i + 1;
-      err_code = netval_to_dbval (argv[type_idx], argv[val_idx], &(value_list[i]), net_buf, desired_type, typed_null);
+      err_code = netval_to_dbval (argv[type_idx], argv[val_idx], &(value_list[i]), net_buf, desired_type, typed_null,
+				  DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V14));
       if (err_code < 0)
 	{
 	  for (i--; i >= 0; i--)
@@ -5005,7 +5010,7 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
 
 static int
 netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF * net_buf, char desired_type,
-		 bool typed_null)
+		 bool typed_null, bool bit_trailer)
 {
   char type;
   int err_code = 0;
@@ -5155,8 +5160,22 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
       {
 	char *value;
 	int val_size;
+	int bit_length;
 	net_arg_get_str (&value, &val_size, net_value);
-	err_code = db_make_bit (&db_val, val_size * 8, value, val_size * 8);
+	bit_length = val_size * 8;
+	if (bit_trailer && val_size > 0)
+	  {
+	    /* PROTOCOL_V14: the last byte tells how many bits of the byte before it are not in the value */
+	    int bit_unused = (unsigned char) value[val_size - 1];
+
+	    val_size--;
+	    if (bit_unused > 7 || (val_size == 0 && bit_unused != 0))
+	      {
+		return ERROR_INFO_SET (CAS_ER_TYPE_CONVERSION, CAS_ERROR_INDICATOR);
+	      }
+	    bit_length = val_size * 8 - bit_unused;
+	  }
+	err_code = db_make_bit (&db_val, bit_length, value, bit_length);
       }
       break;
     case CCI_U_TYPE_NUMERIC:
@@ -5421,7 +5440,8 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 		break;
 	      }
 
-	    ele_size = netval_to_dbval (ele_type_arg, cur_p, &ele_val, net_buf, desired_type, false);
+	    /* a collection element is sent without the PROTOCOL_V14 bit trailer */
+	    ele_size = netval_to_dbval (ele_type_arg, cur_p, &ele_val, net_buf, desired_type, false, false);
 	    if (ele_size < 0)
 	      {
 		return ele_size;
@@ -5628,7 +5648,9 @@ cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_
 	  return err_code;
 	}
 
-      data_size += dbval_to_net_buf (&val, net_buf, 1, max_col_size, null_type_column ? null_type_column[i] : 0);
+      data_size +=
+	dbval_to_net_buf_ex (&val, net_buf, 1, max_col_size, null_type_column ? null_type_column[i] : 0,
+			     DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V14));
       db_value_clear (&val);
     }
 
@@ -5638,6 +5660,20 @@ cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_
 
 static int
 dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_col_size, char column_type_flag)
+{
+  return dbval_to_net_buf_ex (val, net_buf, fetch_flag, max_col_size, column_type_flag, false);
+}
+
+/*
+ * dbval_to_net_buf_ex () - dbval_to_net_buf () that can send a BIT or BIT VARYING value with its bit length
+ *   bit_trailer(in): append the PROTOCOL_V14 trailer to a BIT or BIT VARYING value
+ *
+ * Note: Only a value the driver reads as a column of a row or a CALL result gets the trailer.  A collection
+ *   element and the other callers keep the bytes alone.
+ */
+static int
+dbval_to_net_buf_ex (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_col_size, char column_type_flag,
+		     bool bit_trailer)
 {
   int data_size = 0;
   unsigned char ext_col_type;
@@ -5680,15 +5716,25 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
     case DB_TYPE_BIT:
       {
 	int length = 0;
+	int bit_length;
 
 	DB_CONST_C_BIT bit = db_get_bit (val, &length);
+	bit_length = length;
 	length = (length + 7) / 8;
-	if (max_col_size > 0)
+	if (max_col_size > 0 && length > max_col_size)
 	  {
-	    length = MIN (length, max_col_size);
+	    length = max_col_size;
+	    bit_length = length * 8;
 	  }
-	/* do not append NULL terminator */
-	add_res_data_bytes (net_buf, bit, length, ext_col_type, &data_size);
+	if (bit_trailer)
+	  {
+	    add_res_data_bit (net_buf, bit, length, length * 8 - bit_length, ext_col_type, &data_size);
+	  }
+	else
+	  {
+	    /* do not append NULL terminator */
+	    add_res_data_bytes (net_buf, bit, length, ext_col_type, &data_size);
+	  }
       }
       break;
     case DB_TYPE_VARCHAR:
@@ -7629,6 +7675,33 @@ add_res_data_bytes (T_NET_BUF * net_buf, const char *str, int size, unsigned cha
   if (net_size)
     {
       *net_size = NET_SIZE_INT + (ext_type ? NET_BUF_TYPE_SIZE (net_buf) : 0) + size;
+    }
+}
+
+/*
+ * add_res_data_bit () - add a BIT or BIT VARYING value followed by its PROTOCOL_V14 trailer
+ *   bit_unused(in): bits of the last byte that are not in the value, 0 to 7
+ */
+static void
+add_res_data_bit (T_NET_BUF * net_buf, const char *bit, int size, int bit_unused, unsigned char ext_type,
+		  int *net_size)
+{
+  if (ext_type)
+    {
+      net_buf_cp_int (net_buf, NET_BUF_TYPE_SIZE (net_buf) + size + 1, NULL);	/* type, trailer */
+      net_buf_cp_cas_type_and_charset (net_buf, ext_type, CAS_SCHEMA_DEFAULT_CHARSET);
+    }
+  else
+    {
+      net_buf_cp_int (net_buf, size + 1, NULL);	/* trailer */
+    }
+
+  net_buf_cp_str (net_buf, bit, size);
+  net_buf_cp_byte (net_buf, (char) bit_unused);
+
+  if (net_size)
+    {
+      *net_size = NET_SIZE_INT + (ext_type ? NET_BUF_TYPE_SIZE (net_buf) : 0) + size + NET_SIZE_BYTE;
     }
 }
 
@@ -10771,7 +10844,8 @@ fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_inf
   net_buf_cp_object (net_buf, &tuple_obj);
 
   val_ptr = (DB_VALUE *) call_info->dbval_ret;
-  dbval_to_net_buf (val_ptr, net_buf, 0, srv_handle->max_col_size, 1);
+  dbval_to_net_buf_ex (val_ptr, net_buf, 0, srv_handle->max_col_size, 1,
+		       DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V14));
 
   out_vals = (DB_VALUE **) call_info->dbval_args;
   db_make_null (&null_val);
@@ -10784,7 +10858,8 @@ fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_inf
 	  val_ptr = out_vals[i];
 	}
 
-      dbval_to_net_buf (val_ptr, net_buf, 0, srv_handle->max_col_size, 1);
+      dbval_to_net_buf_ex (val_ptr, net_buf, 0, srv_handle->max_col_size, 1,
+			   DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V14));
     }
 
   if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V5))
