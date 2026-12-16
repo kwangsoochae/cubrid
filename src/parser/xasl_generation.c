@@ -18363,6 +18363,12 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
   if (pdblink->sql_escaped != NULL)
     {
       sql_escaped = pt_append_string (parser, "/* DBLINK SELECT */ ", (char *) pdblink->sql_escaped->bytes);
+      if (sql_escaped == NULL)
+	{
+	  /* NULL would mean that the text is the same for every remote. */
+	  PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  return NULL;
+	}
     }
 
   if (pdblink->pushed_pred)
@@ -25579,7 +25585,7 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
   int n, i;
   char **cols, **exprs;
   unsigned int save_custom_print;
-  bool ok;
+  bool ok, has_escaped = false;
 
   *num_bound = 0;
   if (statement->info.insert.odku_assignments == NULL)
@@ -25592,7 +25598,7 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
 
   n = pt_length_of_list (statement->info.insert.odku_assignments);
   cols = (char **) parser_alloc (parser, n * sizeof (char *));
-  exprs = (char **) parser_alloc (parser, n * sizeof (char *));
+  exprs = (char **) parser_alloc (parser, 2 * n * sizeof (char *));
   if (cols == NULL || exprs == NULL)
     {
       PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
@@ -25607,7 +25613,9 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
 
   for (assign = statement->info.insert.odku_assignments, i = 0; assign != NULL && i < n; assign = assign->next, i++)
     {
-      PARSER_VARCHAR *printed;
+      PARSER_VARCHAR *printed, *printed_escaped;
+
+      exprs[n + i] = NULL;
 
       /* the gate admits only an assignment to a plain name -- reaching here otherwise means a plan built wrong */
       if (assign->node_type != PT_EXPR || assign->info.expr.op != PT_ASSIGN || assign->info.expr.arg1 == NULL
@@ -25655,13 +25663,34 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
 	  break;
 	}
 
+      if (!pt_print_dblink_escaped (parser, pt_print_bytes, assign->info.expr.arg2, printed, &printed_escaped))
+	{
+	  PT_ERRORm (parser, assign, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  ok = false;
+	  break;
+	}
+
       exprs[i] = (char *) printed->bytes;
+      if (printed_escaped != NULL)
+	{
+	  exprs[n + i] = (char *) printed_escaped->bytes;
+	  has_escaped = true;
+	}
     }
 
   parser->custom_print = save_custom_print;
   if (!ok)
     {
       return false;
+    }
+
+  /* The sink sends one half or the other, so the second one needs every value. */
+  for (i = 0; has_escaped && i < n; i++)
+    {
+      if (exprs[n + i] == NULL)
+	{
+	  exprs[n + i] = exprs[i];
+	}
     }
 
   insert->remote_odku_cols = cols;
@@ -26229,6 +26258,39 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * pt_append_remote_set_text () - append a piece to the SET text of a remote UPDATE, and to its pair
+ *   return: false on allocation failure. A NULL escaped then does not mean that it is the same
+ *   parser(in):
+ *   text(in/out): for a remote that reads a backslash as an ordinary character
+ *   escaped(in/out): for a remote that reads it as an escape character. NULL while it is the same
+ *   piece(in):
+ *   piece_escaped(in): NULL when it is the same as piece
+ */
+static bool
+pt_append_remote_set_text (PARSER_CONTEXT * parser, char **text, char **escaped, const char *piece,
+			   const char *piece_escaped)
+{
+  if (piece_escaped != NULL && *escaped == NULL)
+    {
+      *escaped = pt_append_string (parser, NULL, *text);
+      if (*escaped == NULL)
+	{
+	  return false;
+	}
+    }
+  if (*escaped != NULL)
+    {
+      *escaped = pt_append_string (parser, *escaped, piece_escaped != NULL ? piece_escaped : piece);
+      if (*escaped == NULL)
+	{
+	  return false;
+	}
+    }
+  *text = pt_append_string (parser, *text, piece);
+  return *text != NULL;
+}
+
+/*
  * pt_to_update_xasl_remote_subquery () - Remote UPDATE + local subquery: build the UPDATE_PROC the sink
  *   runs. The SET clause the remote receives is deparsed here with a placeholder per bound value, and the
  *   WHERE key column and operator are carried when the statement has a WHERE.
@@ -26253,8 +26315,10 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *cond, *driving_subq = NULL;
   PT_ASSIGNMENTS_HELPER ea;
   const char *op_sql = NULL, *key_col = NULL, *key_cast = NULL;
-  char *set_text = NULL, *piece = NULL;
+  char *set_text = NULL, *set_text_escaped = NULL;
+  PARSER_VARCHAR *piece, *piece_escaped;
   unsigned int save_custom_print;
+  bool ok;
   int num_set_binds = 0;
 
   assert (parser != NULL && statement != NULL);
@@ -26307,18 +26371,23 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  return NULL;
 	}
 
-      if (set_text != NULL)
-	{
-	  set_text = pt_append_string (parser, set_text, ", ");
-	}
       /* Appended unquoted, as the key column is in dblink_dml_build_delete_sql () (see the TODO there). Unlike
        * that key, this text is built here, where the remote vendor is not known yet. */
-      set_text = pt_append_string (parser, set_text, ea.lhs->info.name.original);
-      set_text = pt_append_string (parser, set_text, " = ");
+      if ((set_text != NULL && !pt_append_remote_set_text (parser, &set_text, &set_text_escaped, ", ", NULL))
+	  || !pt_append_remote_set_text (parser, &set_text, &set_text_escaped, ea.lhs->info.name.original, NULL)
+	  || !pt_append_remote_set_text (parser, &set_text, &set_text_escaped, " = ", NULL))
+	{
+	  PT_ERRORm (parser, ea.lhs, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  return NULL;
+	}
 
       if (PT_IS_QUERY (ea.rhs))
 	{
-	  set_text = pt_append_string (parser, set_text, "?");
+	  if (!pt_append_remote_set_text (parser, &set_text, &set_text_escaped, "?", NULL))
+	    {
+	      PT_ERRORm (parser, ea.rhs, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      return NULL;
+	    }
 
 	  /* one placeholder takes one value; hidden columns (an ORDER BY key, say) would make the aptr's
 	   * tuple wider than that, so check the visible width the way the WHERE subquery is checked. */
@@ -26388,15 +26457,21 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  parser->custom_print |=
 	    PT_PRINT_SUPPRESS_SERVER_NAME | PT_PRINT_SUPPRESS_SERIAL_CONV | PT_PRINT_NO_HOST_VAR_INDEX |
 	    PT_PRINT_SUPPRESS_FOR_DBLINK | PT_SUPPRESS_RESOLVED;
-	  piece = parser_print_tree (parser, ea.rhs);
+	  piece = pt_print_bytes (parser, ea.rhs);
+	  ok = (piece != NULL && pt_print_dblink_escaped (parser, pt_print_bytes, ea.rhs, piece, &piece_escaped));
 	  parser->custom_print = save_custom_print;
 
-	  if (piece == NULL)
+	  if (!ok)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote UPDATE sink: cannot print a SET value");
 	      return NULL;
 	    }
-	  set_text = pt_append_string (parser, set_text, piece);
+	  if (!pt_append_remote_set_text (parser, &set_text, &set_text_escaped, (char *) piece->bytes,
+					  (char *) pt_get_varchar_bytes (piece_escaped)))
+	    {
+	      PT_ERRORm (parser, ea.rhs, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      return NULL;
+	    }
 	}
     }
 
@@ -26419,6 +26494,7 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
       upd->sink.remote_key_cast_type = (char *) key_cast;
     }
   upd->remote_set_text = set_text;
+  upd->remote_set_text_escaped = set_text_escaped;
   upd->remote_num_set_binds = num_set_binds;
 
   if (upd->sink.table_name == NULL || (key_col != NULL && upd->sink.remote_key_col == NULL) || pt_has_error (parser))
@@ -35015,10 +35091,10 @@ pt_dblink_merge_append_part (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PARSER
  *   return: the text, or NULL with a parser error set
  *   merge(in): a copy of the PT_MERGE whose columns are already qualified and renamed
  */
-static char *
-pt_dblink_merge_print_clauses (PARSER_CONTEXT * parser, PT_NODE * merge)
+static PARSER_VARCHAR *
+pt_dblink_merge_print_clauses (PARSER_CONTEXT * parser, const PT_NODE * merge)
 {
-  PT_MERGE_INFO *info = &merge->info.merge;
+  const PT_MERGE_INFO *info = &merge->info.merge;
   PT_NODE_LIST_INFO *list_info;
   PARSER_VARCHAR *q = NULL;
   PT_NODE *assign;
@@ -35079,7 +35155,7 @@ pt_dblink_merge_print_clauses (PARSER_CONTEXT * parser, PT_NODE * merge)
 
   if (q != NULL && !failed)
     {
-      return (char *) pt_get_varchar_bytes (q);
+      return q;
     }
 
   PT_ERRORm (parser, merge, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
@@ -35196,8 +35272,10 @@ pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_DBLINK_MERGE_LAYOUT layout;
   PT_DBLINK_MERGE_TARGET_QUAL qual;
   const char *target_alias, *source_alias;
+  PARSER_VARCHAR *clauses, *clauses_escaped;
   unsigned int save_custom_print;
   int num_cols, i;
+  bool ok;
 
   assert (parser != NULL && statement != NULL);
 
@@ -35350,11 +35428,13 @@ pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
   parser->custom_print |=
     PT_PRINT_SUPPRESS_SERVER_NAME | PT_PRINT_SUPPRESS_SERIAL_CONV | PT_PRINT_NO_HOST_VAR_INDEX |
     PT_PRINT_SUPPRESS_FOR_DBLINK;
-  merge->remote_clause_text = pt_dblink_merge_print_clauses (parser, copy);
+  clauses = pt_dblink_merge_print_clauses (parser, copy);
+  ok = (clauses != NULL
+	&& pt_print_dblink_escaped (parser, pt_dblink_merge_print_clauses, copy, clauses, &clauses_escaped));
   parser->custom_print = save_custom_print;
 
   parser_free_tree (parser, copy);
-  if (merge->remote_clause_text == NULL)
+  if (!ok)
     {
       if (!pt_has_error (parser))
 	{
@@ -35362,6 +35442,9 @@ pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
       return NULL;
     }
+
+  merge->remote_clause_text = (char *) clauses->bytes;
+  merge->remote_clause_text_escaped = (char *) pt_get_varchar_bytes (clauses_escaped);
 
   for (col = pt_get_select_list (parser, src_query), i = 0; i < num_cols; col = col->next, i++)
     {

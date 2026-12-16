@@ -151,12 +151,15 @@ struct dblink_dml_state
 
 /* Assignments a remote ON DUPLICATE KEY UPDATE clause carries. cols[i] is the remote column name. exprs[i] is
  * its new value, printed as remote SQL, or NULL for a value bound per row. A NULL exprs[i] goes out as "?" and
- * is bound after the INSERT values, in clause order. Both arrays are num_assigns long. */
+ * is bound after the INSERT values, in clause order. Each array is num_assigns long.
+ * exprs_escaped is sent instead of exprs when the remote reads a backslash as an escape character.
+ * It is NULL when no literal has one. */
 typedef struct dblink_odku_assigns DBLINK_ODKU_ASSIGNS;
 struct dblink_odku_assigns
 {
   char **cols;
   char **exprs;
+  char **exprs_escaped;
   int num_assigns;
 };
 
@@ -171,8 +174,9 @@ typedef enum dblink_dml_kind
 } DBLINK_DML_KIND;
 
 extern int dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML_SINK * sink,
-			    char **attr_names, int num_attrs, int num_bind, const char *set_text, int num_set,
-			    const DBLINK_ODKU_ASSIGNS * odku, const MERGE_PROC_NODE * merge, DBLINK_DML_STATE * state);
+			    char **attr_names, int num_attrs, int num_bind, const char *set_text,
+			    const char *set_text_escaped, int num_set, const DBLINK_ODKU_ASSIGNS * odku,
+			    const MERGE_PROC_NODE * merge, DBLINK_DML_STATE * state);
 extern int dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VALUE ** vals,
 				   int num_vals, int *affected_rows);
 extern int dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);

@@ -4643,6 +4643,7 @@ stx_build_update_proc (THREAD_ENTRY * thread_p, char *ptr, UPDATE_PROC_NODE * up
   ptr = stx_restore_remote_dml_sink (thread_p, ptr, &update_info->sink);
 
   update_info->remote_set_text = stx_restore_string (thread_p, ptr);
+  update_info->remote_set_text_escaped = stx_restore_string (thread_p, ptr);
   ptr = or_unpack_int (ptr, &update_info->remote_num_set_binds);
 
   return ptr;
@@ -4898,7 +4899,7 @@ stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * in
       insert_info->remote_odku_cols =
 	(char **) stx_alloc_struct (thread_p, sizeof (char *) * insert_info->remote_num_odku);
       insert_info->remote_odku_exprs =
-	(char **) stx_alloc_struct (thread_p, sizeof (char *) * insert_info->remote_num_odku);
+	(char **) stx_alloc_struct (thread_p, sizeof (char *) * 2 * insert_info->remote_num_odku);
       if (insert_info->remote_odku_cols == NULL || insert_info->remote_odku_exprs == NULL)
 	{
 	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
@@ -4908,6 +4909,7 @@ stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * in
 	{
 	  insert_info->remote_odku_cols[i] = stx_restore_string (thread_p, ptr);
 	  insert_info->remote_odku_exprs[i] = stx_restore_string (thread_p, ptr);
+	  insert_info->remote_odku_exprs[insert_info->remote_num_odku + i] = stx_restore_string (thread_p, ptr);
 	}
     }
 
@@ -5151,6 +5153,7 @@ stx_build_merge_proc (THREAD_ENTRY * thread_p, char *ptr, MERGE_PROC_NODE * merg
   merge_info->remote_target_alias = stx_restore_string (thread_p, ptr);
   merge_info->remote_source_alias = stx_restore_string (thread_p, ptr);
   merge_info->remote_clause_text = stx_restore_string (thread_p, ptr);
+  merge_info->remote_clause_text_escaped = stx_restore_string (thread_p, ptr);
 
   ptr = or_unpack_int (ptr, &merge_info->remote_num_binds);
   if (merge_info->remote_num_binds < 0)

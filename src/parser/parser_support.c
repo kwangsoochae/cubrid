@@ -15494,7 +15494,17 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
   if (dml_escaped != NULL)
     {
       /* A copy, as an append may change comment in place. */
-      dml_escaped = pt_append_varchar (parser, pt_append_varchar (parser, NULL, comment), dml_escaped);
+      PARSER_VARCHAR *comment_copy = pt_append_varchar (parser, NULL, comment);
+
+      /* Check each step, as an append to NULL starts a new string. */
+      dml_escaped = (comment_copy != NULL) ? pt_append_varchar (parser, comment_copy, dml_escaped) : NULL;
+      if (dml_escaped == NULL)
+	{
+	  /* NULL would mean that the text is the same for every remote. */
+	  parser->custom_print = save_custom_print;
+	  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  return;
+	}
     }
 
   val->info.value.data_value.str = pt_append_bytes (parser, comment, (const char *) dml->bytes, dml->length);

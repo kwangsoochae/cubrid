@@ -22695,8 +22695,8 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
   int val_no = 0, num_odku_bound = 0, odku_start = 0, row_affected, i;
   char **attr_names = NULL;
   int num_attrs = 0, num_set = 0;
-  const char *set_text = NULL;
-  DBLINK_ODKU_ASSIGNS odku = { NULL, NULL, 0 };
+  const char *set_text = NULL, *set_text_escaped = NULL;
+  DBLINK_ODKU_ASSIGNS odku = { NULL, NULL, NULL, 0 };
   DBLINK_DML_STATE dblink_state = { -1, -1, false, false, false };
 
   /* only an UPDATE that sends no WHERE has nothing to scan: its statement goes once, with the SET values */
@@ -22733,6 +22733,10 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	      {
 		num_odku_bound++;
 	      }
+	    if (odku.exprs[odku.num_assigns + i] != NULL)
+	      {
+		odku.exprs_escaped = odku.exprs + odku.num_assigns;
+	      }
 	  }
 	/* A NULL that the plan did not leave would bind one more column of the row, without an error. */
 	if (num_odku_bound != insert->remote_num_odku_bound)
@@ -22768,6 +22772,7 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 
 	sink = &upd->sink;
 	set_text = upd->remote_set_text;
+	set_text_escaped = upd->remote_set_text_escaped;
 	num_set = upd->remote_num_set_binds;
 	/* one slot per SET placeholder, plus the WHERE value when the statement sends one */
 	upd_bindv = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * (num_set + 1));
@@ -22829,8 +22834,8 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
     }
 
   /* open remote connection and prepare the statement this kind sends */
-  if (dblink_dml_open (thread_p, kind, sink, attr_names, num_attrs, val_no, set_text, num_set, &odku,
-		       (kind == DBLINK_DML_MERGE ? &xasl->proc.merge : NULL), &dblink_state) != NO_ERROR)
+  if (dblink_dml_open (thread_p, kind, sink, attr_names, num_attrs, val_no, set_text, set_text_escaped, num_set,
+		       &odku, (kind == DBLINK_DML_MERGE ? &xasl->proc.merge : NULL), &dblink_state) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
       goto exit_on_error;

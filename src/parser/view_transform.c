@@ -5359,9 +5359,23 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
 	  if (pushed_pred_escaped != NULL)
 	    {
 	      /* Only our predicate differs. The SQL inside the parentheses goes as it is. */
+	      /* Check each step, as an append to NULL starts a new string. */
 	      sql_escaped = pt_append_varchar (parser, NULL, rewritten);
-	      sql_escaped = pt_append_bytes (parser, sql_escaped, " WHERE ", 7);
-	      sql_escaped = pt_append_varchar (parser, sql_escaped, pushed_pred_escaped);
+	      if (sql_escaped != NULL)
+		{
+		  sql_escaped = pt_append_bytes (parser, sql_escaped, " WHERE ", 7);
+		}
+	      if (sql_escaped != NULL)
+		{
+		  sql_escaped = pt_append_varchar (parser, sql_escaped, pushed_pred_escaped);
+		}
+	      if (sql_escaped == NULL)
+		{
+		  /* NULL would mean that the text is the same for every remote. */
+		  parser->custom_print = save_custom;
+		  PT_ERRORm (parser, query, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		  return;
+		}
 	    }
 
 	  /* where predicate */

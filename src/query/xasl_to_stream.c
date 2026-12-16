@@ -4453,6 +4453,13 @@ xts_process_update_proc (char *ptr, const UPDATE_PROC_NODE * update_info)
     }
   ptr = or_pack_int (ptr, offset);
 
+  offset = xts_save_string (update_info->remote_set_text_escaped);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
   ptr = or_pack_int (ptr, update_info->remote_num_set_binds);
 
   return ptr;
@@ -4688,6 +4695,13 @@ xts_process_insert_proc (char *ptr, const INSERT_PROC_NODE * insert_info)
 	  return NULL;
 	}
       ptr = or_pack_int (ptr, offset);
+
+      offset = xts_save_string (insert_info->remote_odku_exprs[insert_info->remote_num_odku + i]);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
     }
 
   offset = xts_save_domain_array (insert_info->att_domains, insert_info->num_vals);
@@ -4750,6 +4764,13 @@ xts_process_merge_proc (char *ptr, const MERGE_PROC_NODE * merge_info)
   ptr = or_pack_int (ptr, offset);
 
   offset = xts_save_string (merge_info->remote_clause_text);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_string (merge_info->remote_clause_text_escaped);
   if (offset == ER_FAILED)
     {
       return NULL;
@@ -7226,6 +7247,7 @@ xts_sizeof_update_proc (const UPDATE_PROC_NODE * update_info)
 	   + PTR_SIZE		/* mvcc_cond_reev_classes */
 	   + xts_sizeof_remote_dml_sink ()	/* remote UPDATE + local subquery sink fields */
 	   + PTR_SIZE		/* remote_set_text */
+	   + PTR_SIZE		/* remote_set_text_escaped */
 	   + OR_INT_SIZE);	/* remote_num_set_binds */
 
   return size;
@@ -7305,7 +7327,7 @@ xts_sizeof_insert_proc (const INSERT_PROC_NODE * insert_info)
 	   + OR_INT_SIZE	/* remote_num_odku */
 	   + OR_INT_SIZE	/* remote_odku_val_start */
 	   + OR_INT_SIZE	/* remote_num_odku_bound */
-	   + (insert_info->remote_num_odku * 2 * PTR_SIZE)	/* remote_odku_cols + remote_odku_exprs */
+	   + (insert_info->remote_num_odku * 3 * PTR_SIZE)	/* remote_odku_cols + remote_odku_exprs */
 	   + PTR_SIZE		/* att_domains */
 	   + PTR_SIZE);		/* default_types */
 
@@ -7329,6 +7351,7 @@ xts_sizeof_merge_proc (const MERGE_PROC_NODE * merge_info)
 	   + PTR_SIZE		/* remote_target_alias */
 	   + PTR_SIZE		/* remote_source_alias */
 	   + PTR_SIZE		/* remote_clause_text */
+	   + PTR_SIZE		/* remote_clause_text_escaped */
 	   + OR_INT_SIZE	/* remote_num_binds */
 	   + (merge_info->remote_num_binds * PTR_SIZE)	/* remote_bind_cast */
 	   + PTR_SIZE		/* remote_bind_char_len */

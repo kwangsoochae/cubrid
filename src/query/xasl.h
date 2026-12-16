@@ -459,6 +459,8 @@ struct update_proc_node
    */
   REMOTE_DML_SINK sink;
   char *remote_set_text;	/* SET clause with a placeholder per bound value: "c1 = ?, c2 = c2 + 1" */
+  char *remote_set_text_escaped;	/* the same for a remote that reads a backslash as an
+					 * escape character. NULL when no literal has one */
   int remote_num_set_binds;	/* placeholders in remote_set_text; that many aptrs supply values, in chain order */
 };
 
@@ -487,8 +489,11 @@ struct insert_proc_node
   int remote_num_attrs;		/* length of remote_attr_names */
   char **remote_odku_cols;	/* remote columns the ON DUPLICATE KEY UPDATE clause assigns (array) */
   char **remote_odku_exprs;	/* their new values, printed as remote SQL, or NULL for a value bound per row
-				 * from the source row (array, parallel to cols) */
-  int remote_num_odku;		/* length of remote_odku_cols and remote_odku_exprs */
+				 * from the source row (array, parallel to cols).
+				 * A second half of the same length is for a remote that
+				 * reads a backslash as an escape character. It is all NULL
+				 * when no literal has one */
+  int remote_num_odku;		/* length of remote_odku_cols and half that of remote_odku_exprs */
   int remote_odku_val_start;	/* position in the source row of the first value bound for a NULL remote_odku_exprs */
   int remote_num_odku_bound;	/* number of NULL remote_odku_exprs, as the plan counted them */
   TP_DOMAIN **att_domains;	/* CBRD-27583: the domain of each attribute, in att_id order */
@@ -550,6 +555,8 @@ struct merge_proc_node
   char *remote_target_alias;	/* the name the clauses qualify target columns with */
   char *remote_source_alias;	/* the one-row USING's alias, which qualifies source columns */
   char *remote_clause_text;	/* "ON (...) WHEN ...", source columns written as <alias>.c<n> */
+  char *remote_clause_text_escaped;	/* the same for a remote that reads a backslash as an
+					 * escape character. NULL when no literal has one */
   int remote_num_binds;		/* columns of the one-row USING */
   char **remote_bind_cast;	/* per column: CUBRID remote cast type, NULL for a bare "?" */
   int *remote_bind_char_len;	/* per column: a CHAR source's length, 0 otherwise. Gateway only */

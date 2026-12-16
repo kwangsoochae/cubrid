@@ -445,30 +445,25 @@ dblink_remote_is_cubrid (int conn_handle)
 }
 
 /*
- * dblink_choose_remote_sql () - choose the text to send by how the remote reads a backslash
- *   return: NO_ERROR or ER_DBLINK. On an error nothing was sent.
+ * dblink_remote_escapes_backslash () - does the remote read a backslash in a string literal as an
+ *                                      escape character?
+ *   return: NO_ERROR or ER_DBLINK. On an error no statement was sent.
  *   conn_handle(in): open connection that will run the statement
- *   sql(in): text for a remote that reads a backslash as an ordinary character
- *   sql_escaped(in): text for a remote that reads it as an escape character.
- *                    NULL when it is the same
- *   chosen(out): sql or sql_escaped
+ *   escapes(out):
  *
  * Note: The rule is a setting of the remote session, not of the DBMS type. So the connection is
- *   asked. CCI keeps the answer in the connection. A statement without sql_escaped does not ask.
+ *   asked. CCI keeps the answer in the connection. Call it only when the answer matters, since a
+ *   remote that cannot tell is an error.
  */
 static int
-dblink_choose_remote_sql (int conn_handle, char *sql, char *sql_escaped, char **chosen)
+dblink_remote_escapes_backslash (int conn_handle, bool * escapes)
 {
   int dbms_type;
   long length;
   char to[4];
   T_CCI_ERROR err_buf;
 
-  *chosen = sql;
-  if (sql_escaped == NULL)
-    {
-      return NO_ERROR;
-    }
+  *escapes = false;
 
   dbms_type = cci_get_dbms_type (conn_handle);
   if (dbms_type == CAS_DBMS_ORACLE || dbms_type == CAS_PROXY_DBMS_ORACLE || dbms_type == CAS_CGW_DBMS_ORACLE)
@@ -488,11 +483,30 @@ dblink_choose_remote_sql (int conn_handle, char *sql, char *sql_escaped, char **
       return ER_DBLINK;
     }
 
-  if (length == 2)
+  *escapes = (length == 2);
+  return NO_ERROR;
+}
+
+/*
+ * dblink_choose_remote_sql () - choose the text to send by how the remote reads a backslash
+ *   return: NO_ERROR or ER_DBLINK. On an error no statement was sent.
+ *   conn_handle(in): open connection that will run the statement
+ *   sql(in): text for a remote that reads a backslash as an ordinary character
+ *   sql_escaped(in): text for a remote that reads it as an escape character.
+ *                    NULL when it is the same, and then the remote is not asked
+ *   chosen(out): sql or sql_escaped
+ */
+static int
+dblink_choose_remote_sql (int conn_handle, char *sql, char *sql_escaped, char **chosen)
+{
+  bool escapes = false;
+
+  if (sql_escaped != NULL && dblink_remote_escapes_backslash (conn_handle, &escapes) != NO_ERROR)
     {
-      *chosen = sql_escaped;
+      return ER_DBLINK;
     }
 
+  *chosen = escapes ? sql_escaped : sql;
   return NO_ERROR;
 }
 
@@ -2149,7 +2163,8 @@ dblink_dml_forget_conn (DBLINK_DML_STATE * state)
  *           db_private_free), error code on failure.
  *   thread_p(in)  : thread entry
  *   table_name(in): remote table name
- *   merge(in)     : the plan's MERGE fields -- aliases, the clause text, and a cast per column
+ *   merge(in)     : the plan's MERGE fields -- aliases, and a cast per column
+ *   clause_text(in): the plan's clause text this remote reads right
  *   is_cubrid(in) : the remote is CUBRID, not a vendor gateway
  *   sql_out(out)  : set to the built SQL text on success
  *
@@ -2161,7 +2176,7 @@ dblink_dml_forget_conn (DBLINK_DML_STATE * state)
  */
 static int
 dblink_dml_build_merge_sql (THREAD_ENTRY * thread_p, const char *table_name, const MERGE_PROC_NODE * merge,
-			    bool is_cubrid, char **sql_out)
+			    const char *clause_text, bool is_cubrid, char **sql_out)
 {
   char *sql, *p;
   size_t sql_len;
@@ -2170,7 +2185,7 @@ dblink_dml_build_merge_sql (THREAD_ENTRY * thread_p, const char *table_name, con
   *sql_out = NULL;
 
   if (merge == NULL || merge->remote_target_alias == NULL || merge->remote_source_alias == NULL
-      || merge->remote_clause_text == NULL || merge->remote_num_binds <= 0 || merge->remote_bind_cast == NULL
+      || clause_text == NULL || merge->remote_num_binds <= 0 || merge->remote_bind_cast == NULL
       || merge->remote_bind_char_len == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote MERGE: the plan carries no statement");
@@ -2178,7 +2193,7 @@ dblink_dml_build_merge_sql (THREAD_ENTRY * thread_p, const char *table_name, con
     }
 
   sql_len = (strlen (table_name) + strlen (merge->remote_target_alias) + strlen (merge->remote_source_alias)
-	     + strlen (merge->remote_clause_text) + 128);
+	     + strlen (clause_text) + 128);
   for (i = 0; i < merge->remote_num_binds; i++)
     {
       /* "CAST(? AS <type>) AS c<n>, ". 64 covers the fixed text, the numbers
@@ -2234,8 +2249,7 @@ dblink_dml_build_merge_sql (THREAD_ENTRY * thread_p, const char *table_name, con
 	  DBLINK_MERGE_SQL_APPEND ("? AS c%d", i + 1);
 	}
     }
-  DBLINK_MERGE_SQL_APPEND ("%s) %s %s", is_cubrid ? "" : " FROM dual", merge->remote_source_alias,
-			   merge->remote_clause_text);
+  DBLINK_MERGE_SQL_APPEND ("%s) %s %s", is_cubrid ? "" : " FROM dual", merge->remote_source_alias, clause_text);
 
 #undef DBLINK_MERGE_SQL_APPEND
 
@@ -2262,6 +2276,8 @@ sql_build_error:
  *   num_attrs(in)   : INSERT and REPLACE only -- length of attr_names (0 when positional)
  *   num_bind(in)    : INSERT and REPLACE only -- number of ? placeholders in VALUES (= INSERT column count)
  *   set_text(in)    : UPDATE only -- the SET clause, with a placeholder per bound value
+ *   set_text_escaped(in): UPDATE only -- set_text for a remote that reads a backslash as an escape
+ *                     character. NULL when it is the same
  *   num_set(in)     : UPDATE only -- number of placeholders in set_text. The WHERE key's placeholder comes
  *                     after them
  *   odku(in)        : INSERT only -- ON DUPLICATE KEY UPDATE assignments; NULL or a zero count means
@@ -2299,8 +2315,8 @@ sql_build_error:
  */
 int
 dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML_SINK * sink, char **attr_names,
-		 int num_attrs, int num_bind, const char *set_text, int num_set, const DBLINK_ODKU_ASSIGNS * odku,
-		 const MERGE_PROC_NODE * merge, DBLINK_DML_STATE * state)
+		 int num_attrs, int num_bind, const char *set_text, const char *set_text_escaped, int num_set,
+		 const DBLINK_ODKU_ASSIGNS * odku, const MERGE_PROC_NODE * merge, DBLINK_DML_STATE * state)
 {
   static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
   int ret;
@@ -2308,6 +2324,10 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
   char *sql = NULL;
   const char *errctx;
   const char *cast_type = NULL;
+  const char *clause_text = (merge != NULL) ? merge->remote_clause_text : NULL;
+  const char *clause_text_escaped = (merge != NULL) ? merge->remote_clause_text_escaped : NULL;
+  DBLINK_ODKU_ASSIGNS odku_escaped;
+  bool escapes;
   char errmsg[sizeof (err_buf.err_msg) + 160];
 
   state->conn_handle = -1;
@@ -2378,6 +2398,29 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 	}
     }
 
+  if (set_text_escaped != NULL || clause_text_escaped != NULL || (odku != NULL && odku->exprs_escaped != NULL))
+    {
+      ret = dblink_remote_escapes_backslash (state->conn_handle, &escapes);
+      if (ret != NO_ERROR)
+	{
+	  /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
+	  dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
+	  return ret;
+	}
+      if (escapes)
+	{
+	  /* This kind has one of them. The others stay NULL, and their kinds do not read them. */
+	  set_text = set_text_escaped;
+	  clause_text = clause_text_escaped;
+	  if (odku != NULL && odku->exprs_escaped != NULL)
+	    {
+	      odku_escaped = *odku;
+	      odku_escaped.exprs = odku->exprs_escaped;
+	      odku = &odku_escaped;
+	    }
+	}
+    }
+
   switch (kind)
     {
     case DBLINK_DML_INSERT:
@@ -2406,8 +2449,8 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 	}
       break;
     case DBLINK_DML_MERGE:
-      ret = dblink_dml_build_merge_sql (thread_p, sink->table_name, merge, dblink_remote_is_cubrid (state->conn_handle),
-					&sql);
+      ret = dblink_dml_build_merge_sql (thread_p, sink->table_name, merge, clause_text,
+					dblink_remote_is_cubrid (state->conn_handle), &sql);
       break;
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: unknown kind");
