@@ -31,6 +31,7 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include "dbtype_def.h"
+#include "log_lsa.hpp"
 #include "storage_common.h"
 #include "thread_compat.hpp"
 
@@ -113,6 +114,10 @@ struct dblink_conn_entry
 				 * connection and is not committed yet. Rolling the connection's remote
 				 * transaction back would therefore lose work the transaction still
 				 * expects to commit. */
+  LOG_LSA last_dml_lsa;		/* the transaction's tail LSA when remote DML last changed rows
+				 * on this connection. Remote DML writes no local log, so a partial
+				 * abort back to a savepoint at or before this LSA undoes the local
+				 * work around it but leaves the remote rows. */
 
   DBLINK_CONN_ENTRY *next;
 };

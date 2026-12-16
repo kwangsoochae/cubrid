@@ -4088,6 +4088,7 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
   dblink_conn_entry->conn_info.xa_unsupported = false;
   dblink_conn_entry->is_2pc_participant = set_participant;
   dblink_conn_entry->has_uncommitted_dml = false;
+  LSA_SET_NULL (&dblink_conn_entry->last_dml_lsa);
 
   snprintf (dblink_conn_entry->conn_info.conn_url, sizeof (dblink_conn_entry->conn_info.conn_url), "%s", conn_url);
   snprintf (dblink_conn_entry->conn_info.user_name, sizeof (dblink_conn_entry->conn_info.user_name), "%s", user_name);
@@ -4189,17 +4190,20 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
 }
 
 /*
- * qmgr_dblink_set_conn_dml () - record whether a connection carries uncommitted remote DML of this
- *                               transaction
+ * qmgr_dblink_set_conn_dml () - record whether a connection carries uncommitted remote DML of
+ *                               this transaction
  *   return: void
  *   thread_p(in):
  *   conn_handle(in): connection the DML ran on
- *   has_dml(in): true once a remote DML statement of this transaction has changed rows on it. The
- *                mark is not lowered again: an undo that leaves the connection clean tears it down
- *                and drops its entry (dblink_dml_stmt_abort), so there is nothing left to clear
+ *   has_dml(in): true once a remote DML statement of this transaction has changed rows on it.
+ *                The mark is not lowered again: an undo that leaves the connection clean tears it
+ *                down and drops its entry (dblink_dml_stmt_abort), so there is nothing
+ *                left to clear
  *
- * Note: While the flag is set, rolling that connection's remote transaction back would discard work the
- *       transaction still expects to commit.
+ * Note: While the flag is set, rolling that connection's remote transaction back would discard
+ *       work the transaction still expects to commit.
+ *       Setting it also records the transaction's tail LSA. A later partial abort to a savepoint
+ *       at or before this LSA goes back past this remote DML.
  */
 void
 qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml)
@@ -4213,6 +4217,17 @@ qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml
       if (dblink->conn_info.conn_handle == conn_handle)
 	{
 	  dblink->has_uncommitted_dml = has_dml;
+	  if (has_dml)
+	    {
+	      LOG_TDES *tdes = LOG_FIND_TDES (tran_index);
+
+	      /* The tail LSA only grows, so the last DML's LSA tells whether any DML of the
+	       * connection is past a savepoint. */
+	      if (tdes != NULL)
+		{
+		  LSA_COPY (&dblink->last_dml_lsa, &tdes->tail_lsa);
+		}
+	    }
 	  return;
 	}
       dblink = dblink->next;
