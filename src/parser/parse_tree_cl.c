@@ -6075,6 +6075,44 @@ pt_print_quoted_value_text (PARSER_CONTEXT * parser, const char *str, int length
 }
 
 /*
+ * pt_print_dblink_escaped () - print a remote text again with the backslash of a literal doubled
+ *   return: false on allocation failure
+ *   parser(in): custom_print is the one the plain text was printed with
+ *   node(in):
+ *   plain(in): the text printed for a remote that reads a backslash as an ordinary character
+ *   escaped(out): the text for a remote that reads it as an escape character.
+ *                 NULL when no string literal has a backslash
+ */
+bool
+pt_print_dblink_escaped (PARSER_CONTEXT * parser, const PT_NODE * node, const PARSER_VARCHAR * plain,
+			 PARSER_VARCHAR ** escaped)
+{
+  unsigned save_double_backslash = parser->flag.dblink_double_backslash;
+
+  *escaped = NULL;
+  if (memchr (plain->bytes, '\\', plain->length) == NULL)
+    {
+      return true;
+    }
+
+  parser->flag.dblink_double_backslash = 1;
+  *escaped = pt_print_bytes (parser, node);
+  parser->flag.dblink_double_backslash = save_double_backslash;
+  if (*escaped == NULL)
+    {
+      return false;
+    }
+
+  if ((*escaped)->length == plain->length)
+    {
+      /* The backslash is not in a literal. */
+      *escaped = NULL;
+    }
+
+  return true;
+}
+
+/*
  * pt_append_quoted_string () - Quote and append a string,
  *                              breaking it into pieces if necessary
  *   return:
@@ -6104,9 +6142,9 @@ pt_append_quoted_string (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, co
     {
       for (i = 0; i < str_length; i++)
 	{
-	  if (str[i] == '\'')
+	  if (str[i] == '\'' || (str[i] == '\\' && parser->flag.dblink_double_backslash))
 	    {
-	      buf = pt_append_bytes (parser, buf, "'", 1);
+	      buf = pt_append_bytes (parser, buf, &str[i], 1);
 	      out_length++;
 	    }
 	  buf = pt_append_bytes (parser, buf, &str[i], 1);
@@ -18282,14 +18320,15 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
       assert (p->info.value.data_value.str != NULL);
       {
 	const char *json_text = (const char *) p->info.value.data_value.str->bytes;
+	const char *doubled = parser->flag.dblink_double_backslash ? "'\\" : "'";
 	const char *quote;
 
 	/* not pt_append_quoted_string (): the json literal grammar takes a single string piece, so it must not split */
 	q = pt_append_nulstring (parser, q, "json \'");
-	while ((quote = strchr (json_text, '\'')) != NULL)
+	while ((quote = strpbrk (json_text, doubled)) != NULL)
 	  {
 	    q = pt_append_bytes (parser, q, json_text, (int) (quote - json_text) + 1);
-	    q = pt_append_nulstring (parser, q, "\'");
+	    q = pt_append_bytes (parser, q, quote, 1);
 	    json_text = quote + 1;
 	  }
 	q = pt_append_nulstring (parser, q, json_text);

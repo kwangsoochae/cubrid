@@ -445,6 +445,58 @@ dblink_remote_is_cubrid (int conn_handle)
 }
 
 /*
+ * dblink_choose_remote_sql () - choose the text to send by how the remote reads a backslash
+ *   return: NO_ERROR or ER_DBLINK. On an error nothing was sent.
+ *   conn_handle(in): open connection that will run the statement
+ *   sql(in): text for a remote that reads a backslash as an ordinary character
+ *   sql_escaped(in): text for a remote that reads it as an escape character.
+ *                    NULL when it is the same
+ *   chosen(out): sql or sql_escaped
+ *
+ * Note: The rule is a setting of the remote session, not of the DBMS type. So the connection is
+ *   asked. CCI keeps the answer in the connection. A statement without sql_escaped does not ask.
+ */
+static int
+dblink_choose_remote_sql (int conn_handle, char *sql, char *sql_escaped, char **chosen)
+{
+  int dbms_type;
+  long length;
+  char to[4];
+  T_CCI_ERROR err_buf;
+
+  *chosen = sql;
+  if (sql_escaped == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  dbms_type = cci_get_dbms_type (conn_handle);
+  if (dbms_type == CAS_DBMS_ORACLE || dbms_type == CAS_PROXY_DBMS_ORACLE || dbms_type == CAS_CGW_DBMS_ORACLE)
+    {
+      /* Oracle has no such setting. A backslash is always an ordinary character. */
+      return NO_ERROR;
+    }
+
+  /* One backslash comes back as two when the remote reads it as an escape character. */
+  length = cci_escape_string (conn_handle, to, "\\", 1, &err_buf);
+  if (length != 1 && length != 2)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
+	      length < 0 && length != CAS_ER_NOT_IMPLEMENTED ? err_buf.err_msg
+	      : "the gateway cannot tell how the remote reads a backslash in a string literal; "
+	      "upgrade the gateway or pass the value as a host variable");
+      return ER_DBLINK;
+    }
+
+  if (length == 2)
+    {
+      *chosen = sql_escaped;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * dblink_refuse_undeclared_codeset () - refuse a value that is not in the codeset declared to the remote
  *   return: ER_DBLINK
  *   dbval(in): value about to be bound
@@ -869,7 +921,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
   T_CCI_ERROR err_buf;
   char *user_name = spec->s.dblink_node.conn_user;
   char *password = spec->s.dblink_node.conn_password;
-  char *sql_text = spec->s.dblink_node.conn_sql;
+  char *sql_text;
 
   /* acquire a remote connection (honors DBLINK_AUTO_COMMIT; DML = 2PC participant when pooled) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
@@ -878,6 +930,12 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
   if (ret != NO_ERROR)
     {
       return ret;
+    }
+
+  if (dblink_choose_remote_sql (conn_handle, spec->s.dblink_node.conn_sql, spec->s.dblink_node.conn_sql_escaped,
+				&sql_text) != NO_ERROR)
+    {
+      goto error_exit;
     }
 
   stmt_handle = cci_prepare (conn_handle, sql_text, 0, &err_buf);

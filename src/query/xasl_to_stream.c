@@ -5867,6 +5867,13 @@ xts_process_dblink_spec_type (char *ptr, const DBLINK_SPEC_TYPE * dblink_spec)
     }
   ptr = or_pack_int (ptr, offset);
 
+  offset = xts_save_string (dblink_spec->conn_sql_escaped);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
   return ptr;
 }
 
@@ -8541,7 +8548,8 @@ xts_sizeof_dblink_spec_type (const DBLINK_SPEC_TYPE * dblink_spec)
 	   + PTR_SIZE		/* conn_rul */
 	   + PTR_SIZE		/* conn_user */
 	   + PTR_SIZE		/* conn_password */
-	   + PTR_SIZE);		/* conn_sql */
+	   + PTR_SIZE		/* conn_sql */
+	   + PTR_SIZE);		/* conn_sql_escaped */
 
   return size;
 }

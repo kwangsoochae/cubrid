@@ -6315,7 +6315,7 @@ pt_make_dblink_access_spec (ACCESS_METHOD access,
 			    PRED_EXPR * where_pred,
 			    REGU_VARIABLE_LIST pred_list,
 			    REGU_VARIABLE_LIST attr_list, char *url, char *user, char *password,
-			    int host_var_count, int *host_var_index, char *sql)
+			    int host_var_count, int *host_var_index, char *sql, char *sql_escaped)
 {
   ACCESS_SPEC_TYPE *spec;
 
@@ -6328,6 +6328,7 @@ pt_make_dblink_access_spec (ACCESS_METHOD access,
       spec->s.dblink_node.conn_user = user;
       spec->s.dblink_node.conn_password = password;
       spec->s.dblink_node.conn_sql = sql;
+      spec->s.dblink_node.conn_sql_escaped = sql_escaped;
       spec->s.dblink_node.host_var_count = host_var_count;
       spec->s.dblink_node.host_var_index = host_var_index;
       spec->s.dblink_node.corr_key_count = 0;
@@ -18375,7 +18376,7 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
 				       (char *) pdblink->url->info.value.data_value.str->bytes,
 				       (char *) pdblink->user->info.value.data_value.str->bytes,
 				       (char *) pdblink->pwd->info.value.data_value.str->bytes,
-				       pdblink->host_vars.count, pdblink->host_vars.index, (char *) sql);
+				       pdblink->host_vars.count, pdblink->host_vars.index, (char *) sql, NULL);
 
   if (access)
     {
@@ -25359,13 +25360,14 @@ pt_to_xasl_for_dblink (PARSER_CONTEXT * parser, PT_NODE * spec)
 
   char *sql =
     (char *) (pdblink->rewritten ? pdblink->rewritten->bytes : pdblink->qstr->info.value.data_value.str->bytes);
+  char *sql_escaped = (char *) pt_get_varchar_bytes (pdblink->sql_escaped);
 
   xasl->spec_list =
     pt_make_dblink_access_spec (ACCESS_METHOD_SEQUENTIAL, NULL, NULL, NULL,
 				(char *) pdblink->url->info.value.data_value.str->bytes,
 				(char *) pdblink->user->info.value.data_value.str->bytes,
 				(char *) pdblink->pwd->info.value.data_value.str->bytes,
-				pdblink->host_vars.count, pdblink->host_vars.index, (char *) sql);
+				pdblink->host_vars.count, pdblink->host_vars.index, sql, sql_escaped);
   return xasl;
 }
 

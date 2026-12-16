@@ -3771,6 +3771,8 @@ typedef struct pt_dblink_info
   PT_NODE *cols;		/* column definition  */
   PT_NODE *pushed_pred;		/* pushed predicate from main query */
   PARSER_VARCHAR *rewritten;	/* rewritten query string for dblink */
+  PARSER_VARCHAR *sql_escaped;	/* sent instead of rewritten or qstr when the remote reads a
+				 * backslash as an escape character. NULL when it is the same */
   PT_HOST_VAR_IDX_INFO host_vars;	/* host variable index info for rewritten query */
   bool is_name;			/*  */
 
@@ -4453,6 +4455,8 @@ struct parser_context
 						 * the verification leaves no XASL cache entry (see make_static_sql_text ()) */
     unsigned is_generating_merge_xasl:1;	/* set while pt_to_merge_xasl () runs: the queries it plans, the USING source
 						 * included, execute under a system operation, so serially */
+    unsigned dblink_double_backslash:1;	/* DBLink: print a backslash of a string literal twice.
+					 * For a remote that reads it as an escape character */
     unsigned dblink_skip_implicit_serial_qualifier:1;	/* DBLink: do not merge current schema into unqualified SERIAL names */
     unsigned print_host_var_source:1;	/* CBRD-27583: a plan dump or trace print: a derived host variable
 					 * position prints as the user position it is derived from */

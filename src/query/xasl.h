@@ -1090,6 +1090,8 @@ struct dblink_spec_node
   char *conn_user;		/* user name for remote DB server */
   char *conn_password;		/* password for remote user */
   char *conn_sql;		/* SQL command text for remote database */
+  char *conn_sql_escaped;	/* conn_sql for a remote that reads a backslash as an escape
+				 * character. NULL when it is the same */
 };
 
 struct hash_probe_spec_node

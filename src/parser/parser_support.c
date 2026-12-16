@@ -15231,7 +15231,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
 
   PT_NODE *into_spec = NULL, *upd_spec = NULL, *server;
 
-  PARSER_VARCHAR *comment = NULL, *dml;
+  PARSER_VARCHAR *comment = NULL, *dml, *dml_escaped;
 
   switch (node->node_type)
     {
@@ -15485,6 +15485,18 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
 
   dml = pt_print_bytes (parser, node);
 
+  if (!pt_print_dblink_escaped (parser, node, dml, &dml_escaped))
+    {
+      parser->custom_print = save_custom_print;
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return;
+    }
+  if (dml_escaped != NULL)
+    {
+      /* A copy, as an append may change comment in place. */
+      dml_escaped = pt_append_varchar (parser, pt_append_varchar (parser, NULL, comment), dml_escaped);
+    }
+
   val->info.value.data_value.str = pt_append_bytes (parser, comment, (const char *) dml->bytes, dml->length);
 
   parser->custom_print = save_custom_print;
@@ -15523,6 +15535,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
     }
 
   ct->info.dblink_table.qstr = val;
+  ct->info.dblink_table.sql_escaped = dml_escaped;
 
   for (i = 0; i < snl->stored_cnt; i++)
     {
