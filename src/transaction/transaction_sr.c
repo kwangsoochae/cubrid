@@ -525,8 +525,9 @@ xtran_server_savepoint (THREAD_ENTRY * thread_p, const char *savept_name, LOG_LS
  *              loose_end undo actions to be performed at the client machine.
  *              In this case the transaction manager must obtain and execute
  *              these actions at the client.
- *              Remote DML of the undone span is not undone. The transaction is marked
- *              instead, and its commit is refused (qmgr_dblink_note_partial_abort ()).
+ *              Remote DML of the undone span is undone with remote
+ *              savepoints. When that is not possible, the commit is refused
+ *              (qmgr_dblink_note_partial_abort ()).
  */
 TRAN_STATE
 xtran_server_partial_abort (THREAD_ENTRY * thread_p, const char *savept_name, LOG_LSA * savept_lsa)
@@ -537,7 +538,7 @@ xtran_server_partial_abort (THREAD_ENTRY * thread_p, const char *savept_name, LO
   if (state == TRAN_UNACTIVE_ABORTED)
     {
       /* Remote DML of the undone span is still on its connection.
-       * Mark it so the commit is refused. */
+       * Undo it there, or mark the transaction so the commit is refused. */
       qmgr_dblink_note_partial_abort (thread_p, savept_lsa);
     }
 

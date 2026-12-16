@@ -492,7 +492,7 @@ qmgr_deallocate_dblink_entries (DBLINK_CONN_ENTRY * dblink_p)
     {
       p = dblink_p;
       dblink_p = dblink_p->next;
-      free (p);
+      dblink_free_conn_entry (p);
     }
 }
 
@@ -4103,6 +4103,10 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
   dblink_conn_entry->is_2pc_participant = set_participant;
   dblink_conn_entry->has_uncommitted_dml = false;
   LSA_SET_NULL (&dblink_conn_entry->last_dml_lsa);
+  dblink_conn_entry->stmt_sp_lsa = NULL;
+  dblink_conn_entry->stmt_sp_count = 0;
+  dblink_conn_entry->stmt_sp_capacity = 0;
+  dblink_conn_entry->stmt_sp_unusable = false;
 
   snprintf (dblink_conn_entry->conn_info.conn_url, sizeof (dblink_conn_entry->conn_info.conn_url), "%s", conn_url);
   snprintf (dblink_conn_entry->conn_info.user_name, sizeof (dblink_conn_entry->conn_info.user_name), "%s", user_name);
@@ -4182,7 +4186,7 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
 	    {
 	      prev->next = dblink->next;
 	    }
-	  free_and_init (dblink);
+	  dblink_free_conn_entry (dblink);
 
 	  tran_entry_p->is_dblink_autocommit = true;
 	  for (dblink = tran_entry_p->dblink_entry; dblink != NULL; dblink = dblink->next)
@@ -4218,6 +4222,7 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
  *       work the transaction still expects to commit.
  *       Setting it also records the transaction's tail LSA. A later partial abort to a savepoint
  *       at or before this LSA goes back past this remote DML.
+ *       A rollback to a remote savepoint keeps the flag, because DML before that savepoint may be left.
  */
 void
 qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml)
@@ -4311,15 +4316,16 @@ qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p)
 }
 
 /*
- * qmgr_dblink_note_partial_abort () - mark the transaction when a partial abort left remote DML
- *                                     in place
+ * qmgr_dblink_note_partial_abort () - undo the remote DML of a partially aborted span, or mark the
+ *                                     transaction when it cannot be undone
  *   return: void
  *   thread_p(in):
  *   savept_lsa(in): LSA of the savepoint the transaction went back to
  *
- * Note: A partial abort undoes local work only. Remote DML run at or after the savepoint stays
- *       uncommitted on its connection and would be committed with the transaction. The mark makes
- *       qmgr_check_dblink_trans () refuse that commit.
+ * Note: log_abort_partial () undoes local work only. Remote DML run at or after the savepoint is
+ *       undone here, with the remote savepoints dblink_take_stmt_savepoint () took.
+ *       Where that is not possible, the remote DML stays uncommitted on its connection and would be
+ *       committed with the transaction. The mark makes qmgr_check_dblink_trans () refuse that commit.
  *       Remote DML writes no local log, so DML right after the savepoint has the savepoint's LSA.
  *       That is why the comparison includes equality.
  */
@@ -4332,7 +4338,10 @@ qmgr_dblink_note_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * savept_
 
   for (dblink = tran_entry_p->dblink_entry; dblink != NULL; dblink = dblink->next)
     {
-      if (dblink->has_uncommitted_dml && LSA_GE (&dblink->last_dml_lsa, savept_lsa))
+      /* After a successful rollback, remote DML at or after the savepoint is left only when no remote
+       * savepoint could be taken for it. */
+      if (!dblink_rollback_to_stmt_savepoint (dblink, savept_lsa)
+	  || (dblink->has_uncommitted_dml && LSA_GE (&dblink->last_dml_lsa, savept_lsa)))
 	{
 	  tran_entry_p->is_dblink_partial_abort_kept = true;
 	  return;

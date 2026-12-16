@@ -115,14 +115,25 @@ struct dblink_conn_entry
 				 * transaction back would therefore lose work the transaction still
 				 * expects to commit. */
   LOG_LSA last_dml_lsa;		/* the transaction's tail LSA when remote DML last changed rows
-				 * on this connection. Remote DML writes no local log, so a partial
-				 * abort back to a savepoint at or before this LSA undoes the local
-				 * work around it but leaves the remote rows. */
+				 * on this connection. NULL after the remote was rolled back to a
+				 * savepoint. A partial abort back to a savepoint at or before this
+				 * LSA leaves the remote rows when no remote savepoint covers them,
+				 * and the commit is then refused. */
+  /* Remote savepoints that mirror the local ones. One is taken before the first remote DML after a
+   * local savepoint, and is named after the LSA of that local savepoint. A partial abort rolls the
+   * remote back to the first one at or after the savepoint it goes back to. */
+  LOG_LSA *stmt_sp_lsa;		/* LSAs in ascending order, grown on demand */
+  int stmt_sp_count;
+  int stmt_sp_capacity;
+  bool stmt_sp_unusable;	/* a savepoint could not be taken (e.g. gateway): take no more until a rollback */
 
   DBLINK_CONN_ENTRY *next;
 };
 
+extern void dblink_free_conn_entry (DBLINK_CONN_ENTRY * dblink);
 extern int dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort);
+extern void dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle);
+extern bool dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa);
 extern int dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 				 DBLINK_HOST_VARS * host_vars);
 extern int dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct access_spec_node *spec,
