@@ -120,6 +120,10 @@ struct qmgr_tran_entry
 				 * support, so its whole remote transaction (including work done by earlier
 				 * statements) was rolled back. Committing would silently confirm that loss,
 				 * so the local transaction must be refused at commit time. */
+  bool is_dblink_partial_abort_kept;	/* a partial abort undid local work but left remote DML
+					 * of the same span uncommitted on its connection.
+					 * Committing would keep only the remote half, so the
+					 * commit is refused too. */
 };
 
 typedef struct qmgr_temp_file_list QMGR_TEMP_FILE_LIST;
@@ -753,6 +757,7 @@ qmgr_initialize_tran_entry (QMGR_TRAN_ENTRY * tran_entry_p)
   tran_entry_p->modified_classes_p = NULL;
   tran_entry_p->is_dblink_autocommit = true;
   tran_entry_p->is_dblink_sink_aborted = false;
+  tran_entry_p->is_dblink_partial_abort_kept = false;
   pthread_mutex_init (&tran_entry_p->mutex, NULL);
 }
 
@@ -2419,14 +2424,20 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 
   /* the transaction ends either way, so the mark never outlives it */
   bool sink_aborted = tran_entry_p->is_dblink_sink_aborted;
+  bool partial_abort_kept = tran_entry_p->is_dblink_partial_abort_kept;
   tran_entry_p->is_dblink_sink_aborted = false;
+  tran_entry_p->is_dblink_partial_abort_kept = false;
 
-  if (!is_abort && sink_aborted)
+  if (!is_abort && (sink_aborted || partial_abort_kept))
     {
-      /* A sink statement failed on a connection that could not be rolled back statement by statement,
-       * so that connection's remote transaction - including what earlier statements wrote - is already
-       * gone. Committing here would report success for work that no longer exists, so refuse it and
-       * roll the remaining connections back as well, leaving local and remote both aborted. */
+      /* Committing here would confirm a remote state the transaction no longer matches. Refuse it
+       * and roll the remaining connections back as well, leaving local and remote both aborted.
+       * There are two reasons.
+       * - A sink statement failed on a connection that could not be rolled back statement by
+       *   statement. That connection's remote transaction, with what earlier statements wrote, is
+       *   already gone.
+       * - A partial abort undid local work but left remote DML of the same span. Committing would
+       *   keep remote rows whose local work was undone. */
       if (tran_entry_p->dblink_entry != NULL)
 	{
 	  (void) dblink_end_tran (tran_entry_p->dblink_entry, true);
@@ -2434,8 +2445,10 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 	}
 
       tran_entry_p->is_dblink_autocommit = true;
+      /* The sink reason comes first. Its remote work is already gone. */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1,
-	      "a remote DML statement failed and its remote transaction was rolled back");
+	      sink_aborted ? "a remote DML statement failed and its remote transaction was rolled back"
+	      : "a statement or savepoint rollback could not undo its remote DML, so the transaction was rolled back");
 
       return QMGR_TRAN_DBLINK_ABORTED;
     }
@@ -2518,6 +2531,7 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * function, as do log_commit_local() and logtb_release_tran_index(). Without it the mark reaches
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
+  tran_entry_p->is_dblink_partial_abort_kept = false;
 
   /* if the transaction is aborting, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
@@ -4191,7 +4205,7 @@ qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_handle)
 
 /*
  * qmgr_dblink_set_conn_dml () - record whether a connection carries uncommitted remote DML of
- *                               this transaction
+ *                               this transaction, and the tail LSA of the last one
  *   return: void
  *   thread_p(in):
  *   conn_handle(in): connection the DML ran on
@@ -4294,4 +4308,49 @@ qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p)
   int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
   return qmgr_Query_table.tran_entries_p[tran_index].is_dblink_sink_aborted;
+}
+
+/*
+ * qmgr_dblink_note_partial_abort () - mark the transaction when a partial abort left remote DML
+ *                                     in place
+ *   return: void
+ *   thread_p(in):
+ *   savept_lsa(in): LSA of the savepoint the transaction went back to
+ *
+ * Note: A partial abort undoes local work only. Remote DML run at or after the savepoint stays
+ *       uncommitted on its connection and would be committed with the transaction. The mark makes
+ *       qmgr_check_dblink_trans () refuse that commit.
+ *       Remote DML writes no local log, so DML right after the savepoint has the savepoint's LSA.
+ *       That is why the comparison includes equality.
+ */
+void
+qmgr_dblink_note_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * savept_lsa)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  DBLINK_CONN_ENTRY *dblink;
+
+  for (dblink = tran_entry_p->dblink_entry; dblink != NULL; dblink = dblink->next)
+    {
+      if (dblink->has_uncommitted_dml && LSA_GE (&dblink->last_dml_lsa, savept_lsa))
+	{
+	  tran_entry_p->is_dblink_partial_abort_kept = true;
+	  return;
+	}
+    }
+}
+
+/*
+ * qmgr_dblink_is_partial_abort_kept () - has a partial abort left remote DML of the transaction?
+ *   return: true when qmgr_dblink_note_partial_abort () marked the current transaction
+ *   thread_p(in):
+ *
+ * Note: Only reads the mark, for a 2PC prepare to ask before it votes.
+ */
+bool
+qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  return qmgr_Query_table.tran_entries_p[tran_index].is_dblink_partial_abort_kept;
 }
