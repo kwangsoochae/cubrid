@@ -15485,7 +15485,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
 
   dml = pt_print_bytes (parser, node);
 
-  if (!pt_print_dblink_escaped (parser, node, dml, &dml_escaped))
+  if (!pt_print_dblink_escaped (parser, pt_print_bytes, node, dml, &dml_escaped))
     {
       parser->custom_print = save_custom_print;
       PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);

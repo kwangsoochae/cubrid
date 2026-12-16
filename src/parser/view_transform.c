@@ -5269,6 +5269,7 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
   PT_NODE *push_term_list;
   PARSER_VARCHAR *rewritten = NULL;
   PARSER_VARCHAR *pushed_pred, *query_str, *col_list;
+  PARSER_VARCHAR *pushed_pred_escaped, *sql_escaped;
   unsigned int save_custom;
   int max_pred_order;
 
@@ -5345,8 +5346,24 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
 	}
 #endif
       query->info.dblink_table.rewritten_has_where = false;
+      sql_escaped = NULL;
       if (pushed_pred != NULL)
 	{
+	  if (!pt_print_dblink_escaped (parser, pt_print_and_list, query->info.dblink_table.pushed_pred, pushed_pred,
+					&pushed_pred_escaped))
+	    {
+	      parser->custom_print = save_custom;
+	      PT_ERRORm (parser, query, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      return;
+	    }
+	  if (pushed_pred_escaped != NULL)
+	    {
+	      /* Only our predicate differs. The SQL inside the parentheses goes as it is. */
+	      sql_escaped = pt_append_varchar (parser, NULL, rewritten);
+	      sql_escaped = pt_append_bytes (parser, sql_escaped, " WHERE ", 7);
+	      sql_escaped = pt_append_varchar (parser, sql_escaped, pushed_pred_escaped);
+	    }
+
 	  /* where predicate */
 	  rewritten = pt_append_bytes (parser, rewritten, " WHERE ", 7);
 	  rewritten = pt_append_varchar (parser, rewritten, pushed_pred);
@@ -5354,6 +5371,7 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
 	}
 
       query->info.dblink_table.rewritten = rewritten;
+      query->info.dblink_table.sql_escaped = sql_escaped;
 
       /* Mixed path (non-corr + corr both active): pt_copypush_terms just built rewritten with
        * "SELECT * FROM (...) cublink WHERE non_corr_pred".  Append corr pred as "AND col = ?".
@@ -5364,11 +5382,13 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
 	   * since mq_dblink_clear_corr_keys resets rewritten to NULL (which would fall back to a full
 	   * table scan and lose the already-built non-corr predicate). */
 	  PARSER_VARCHAR *saved_rewritten = query->info.dblink_table.rewritten;
+	  PARSER_VARCHAR *saved_sql_escaped = query->info.dblink_table.sql_escaped;
 	  bool saved_has_where = query->info.dblink_table.rewritten_has_where;
 	  if (!mq_dblink_append_corr_pred_sql (parser, &query->info.dblink_table))
 	    {
 	      mq_dblink_clear_corr_keys (parser, &query->info.dblink_table);
 	      query->info.dblink_table.rewritten = saved_rewritten;
+	      query->info.dblink_table.sql_escaped = saved_sql_escaped;
 	      query->info.dblink_table.rewritten_has_where = saved_has_where;
 	    }
 	}
@@ -6664,6 +6684,7 @@ mq_dblink_clear_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
   dinfo->corr_key_count = 0;
   dinfo->corr_sql_built = false;
   dinfo->rewritten = NULL;
+  dinfo->sql_escaped = NULL;
 }
 
 /* Extract column name string from remote_col (PT_NAME / PT_DOT_). */
@@ -6741,6 +6762,7 @@ mq_dblink_build_rewritten_base_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di
  *  (2) mq_copypush_sargable_terms_helper [pure-corr path]: no non-corr terms pushed
  *      → builds "SELECT * FROM (...) cublink WHERE col = ?" from scratch.
  * di->rewritten != NULL → appends AND.  di->rewritten == NULL → builds base SQL + WHERE.
+ * di->sql_escaped gets the same predicate when it is set.  It is set only with rewritten.
  *
  * TODO: Column name is appended unquoted.  Quoting makes identifiers case-sensitive, but
  *       unquoted identifiers are normalized differently by DB (Oracle: uppercase, CUBRID/PostgreSQL:
@@ -6748,7 +6770,7 @@ mq_dblink_build_rewritten_base_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di
 static bool
 mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
 {
-  PARSER_VARCHAR *base;
+  PARSER_VARCHAR *base, *escaped = di->sql_escaped;
   const char *col_name = di->corr_key_col_names[0];
 
   assert (col_name != NULL);
@@ -6805,7 +6827,29 @@ mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di)
     {
       return false;
     }
+
+  if (escaped != NULL)
+    {
+      assert (di->rewritten != NULL && di->rewritten_has_where);
+      escaped = pt_append_bytes (parser, escaped, " AND ", 5);
+      if (escaped == NULL)
+	{
+	  return false;
+	}
+      escaped = pt_append_nulstring (parser, escaped, col_name);
+      if (escaped == NULL)
+	{
+	  return false;
+	}
+      escaped = pt_append_bytes (parser, escaped, " = ?", 4);
+      if (escaped == NULL)
+	{
+	  return false;
+	}
+    }
+
   di->rewritten = base;
+  di->sql_escaped = escaped;
   di->corr_sql_built = true;
   return true;
 }
@@ -6856,7 +6900,7 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
   const char *col;
   PT_NODE *from = statement->info.query.q.select.from;
   UINTPTR dblink_sid = spec->info.spec.id;
-  PARSER_VARCHAR *saved_rewritten;
+  PARSER_VARCHAR *saved_rewritten, *saved_sql_escaped;
   bool saved_has_where;
 
   /* "col = ?" already in rewritten cannot be taken back. */
@@ -6880,9 +6924,11 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 
   /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
   saved_rewritten = dinfo->rewritten;
+  saved_sql_escaped = dinfo->sql_escaped;
   saved_has_where = dinfo->rewritten_has_where;
   mq_dblink_clear_corr_keys (parser, dinfo);
   dinfo->rewritten = saved_rewritten;
+  dinfo->sql_escaped = saved_sql_escaped;
   dinfo->rewritten_has_where = saved_has_where;
 }
 
@@ -9087,6 +9133,7 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	   * below must not drop it here (details / cases in the commit message).  Snapshot before the clear
 	   * (corr count taken before it is zeroed); restored after correlated detection. */
 	  PARSER_VARCHAR *saved_rewritten = dinfo->rewritten;
+	  PARSER_VARCHAR *saved_sql_escaped = dinfo->sql_escaped;
 	  bool saved_has_where = dinfo->rewritten_has_where;
 	  int saved_corr_key_count = dinfo->corr_key_count;
 
@@ -9158,6 +9205,7 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	  if (saved_rewritten != NULL && saved_has_where && saved_corr_key_count == 0)
 	    {
 	      dinfo->rewritten = saved_rewritten;
+	      dinfo->sql_escaped = saved_sql_escaped;
 	      /* Restore rewritten_has_where as a snapshot/restore pair so the flag never diverges from the
 	       * restored string, independent of what mq_dblink_clear_corr_keys resets (today a no-op since
 	       * clear leaves rewritten_has_where untouched). */

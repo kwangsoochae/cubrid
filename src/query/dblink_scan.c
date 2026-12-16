@@ -1006,7 +1006,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
   T_CCI_ERROR err_buf;
   char *user_name = spec->s.dblink_node.conn_user;
   char *password = spec->s.dblink_node.conn_password;
-  char *sql_text = spec->s.dblink_node.conn_sql;
+  char *sql_text;
   T_CCI_CUBRID_STMT stmt_type;
 
   /* acquire a remote connection (honors DBLINK_AUTO_COMMIT; scan = not a 2PC participant) */
@@ -1035,10 +1035,19 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
 	}
     }
 
-  scan_info->stmt_handle = cci_prepare (scan_info->conn_handle, sql_text, 0, &err_buf);
-  if (scan_info->stmt_handle < 0)
+  ret = dblink_choose_remote_sql (scan_info->conn_handle, spec->s.dblink_node.conn_sql,
+				  spec->s.dblink_node.conn_sql_escaped, &sql_text);
+  if (ret == NO_ERROR)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+      scan_info->stmt_handle = cci_prepare (scan_info->conn_handle, sql_text, 0, &err_buf);
+      if (scan_info->stmt_handle < 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+	  ret = ER_DBLINK;
+	}
+    }
+  if (ret != NO_ERROR)
+    {
       if (dblink_auto_commit)
 	{
 	  (void) cci_disconnect (scan_info->conn_handle, &err_buf);

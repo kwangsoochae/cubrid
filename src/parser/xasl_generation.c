@@ -18287,7 +18287,7 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
 {
   ACCESS_SPEC_TYPE *access;
   PT_DBLINK_INFO *pdblink = &(dblink_table->info.dblink_table);
-  char *sql;
+  char *sql, *sql_escaped = NULL;
   int count = 0;
   REGU_VARIABLE *corr_regu = NULL;
 
@@ -18360,6 +18360,11 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
       sql = pt_append_string (parser, "/* DBLINK SELECT */ ", (char *) pdblink->qstr->info.value.data_value.str->bytes);
     }
 
+  if (pdblink->sql_escaped != NULL)
+    {
+      sql_escaped = pt_append_string (parser, "/* DBLINK SELECT */ ", (char *) pdblink->sql_escaped->bytes);
+    }
+
   if (pdblink->pushed_pred)
     {
       parser_walk_tree (parser, pdblink->pushed_pred, pt_host_vars_count, &count, NULL, NULL);
@@ -18376,7 +18381,7 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
 				       (char *) pdblink->url->info.value.data_value.str->bytes,
 				       (char *) pdblink->user->info.value.data_value.str->bytes,
 				       (char *) pdblink->pwd->info.value.data_value.str->bytes,
-				       pdblink->host_vars.count, pdblink->host_vars.index, (char *) sql, NULL);
+				       pdblink->host_vars.count, pdblink->host_vars.index, sql, sql_escaped);
 
   if (access)
     {

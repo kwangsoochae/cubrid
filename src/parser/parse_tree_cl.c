@@ -6078,14 +6078,15 @@ pt_print_quoted_value_text (PARSER_CONTEXT * parser, const char *str, int length
  * pt_print_dblink_escaped () - print a remote text again with the backslash of a literal doubled
  *   return: false on allocation failure
  *   parser(in): custom_print is the one the plain text was printed with
+ *   print(in): function that printed the plain text
  *   node(in):
  *   plain(in): the text printed for a remote that reads a backslash as an ordinary character
  *   escaped(out): the text for a remote that reads it as an escape character.
  *                 NULL when no string literal has a backslash
  */
 bool
-pt_print_dblink_escaped (PARSER_CONTEXT * parser, const PT_NODE * node, const PARSER_VARCHAR * plain,
-			 PARSER_VARCHAR ** escaped)
+pt_print_dblink_escaped (PARSER_CONTEXT * parser, PARSER_VARCHAR * (*print) (PARSER_CONTEXT *, const PT_NODE *),
+			 const PT_NODE * node, const PARSER_VARCHAR * plain, PARSER_VARCHAR ** escaped)
 {
   unsigned save_double_backslash = parser->flag.dblink_double_backslash;
 
@@ -6096,7 +6097,7 @@ pt_print_dblink_escaped (PARSER_CONTEXT * parser, const PT_NODE * node, const PA
     }
 
   parser->flag.dblink_double_backslash = 1;
-  *escaped = pt_print_bytes (parser, node);
+  *escaped = print (parser, node);
   parser->flag.dblink_double_backslash = save_double_backslash;
   if (*escaped == NULL)
     {
