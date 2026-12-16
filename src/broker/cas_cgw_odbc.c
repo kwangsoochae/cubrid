@@ -95,6 +95,10 @@ static T_SUPPORTED_DBMS supported_dbms_list[] =
 static int supported_dbms_max_num = sizeof (supported_dbms_list) / sizeof (T_SUPPORTED_DBMS);
 static T_DBMS_TYPE curr_dbms_type = CAS_DBMS_NONE;
 
+/* How the connected server reads a backslash. The rule is valid only when it is known. */
+static bool is_backslash_rule_known = false;
+static bool is_no_backslash_escapes = false;
+
 T_CGW_HANDLE *local_odbc_handle = NULL;
 
 static char connected_db_name[SRV_CON_DBNAME_SIZE] = { 0, };
@@ -112,6 +116,7 @@ static void cgw_cleanup_handle (T_CGW_HANDLE * handle);
 static void cgw_set_charset (char charset);
 static char cgw_get_charset (void);
 static void cgw_link_server_info (SQLHDBC hdbc);
+static void cgw_load_backslash_rule (SQLHDBC hdbc, T_DBMS_TYPE dbms_type);
 static bool cgw_is_support_datatype (SQLSMALLINT data_type, SQLLEN type_size);
 static int cgw_count_number_of_digits (int num_bits);
 
@@ -262,6 +267,7 @@ cgw_database_connect (T_DBMS_TYPE dbms_type, const char *connect_url, char *db_n
     }
 
   cgw_link_server_info (local_odbc_handle->hdbc);
+  cgw_load_backslash_rule (local_odbc_handle->hdbc, dbms_type);
 
   strncpy (connected_db_name, db_name, sizeof (connected_db_name) - 1);
   strncpy (connected_db_user, db_user, sizeof (connected_db_user) - 1);
@@ -3088,6 +3094,64 @@ cgw_link_server_info (SQLHDBC hdbc)
       cgw_get_driver_info (hdbc, SQL_ODBC_VER, odbc_version, sizeof (odbc_version));
       cas_log_write_and_end (0, false, "ODBC Version : %s", odbc_version);
     }
+}
+
+/*
+ * cgw_load_backslash_rule () - ask MySQL or MariaDB how a backslash in a literal is read
+ *   return: none
+ *   hdbc(in): connected ODBC handle
+ *   dbms_type(in): the linked DBMS
+ *
+ * Note: A failure leaves the rule unknown and keeps the connection.
+ *   Only a statement that needs the rule fails.
+ *   It is asked at connect time. No cursor is open then, and no transaction has started.
+ */
+static void
+cgw_load_backslash_rule (SQLHDBC hdbc, T_DBMS_TYPE dbms_type)
+{
+  SQLHSTMT hstmt = SQL_NULL_HSTMT;
+  SQLINTEGER pos = 0;
+  SQLLEN ind = SQL_NULL_DATA;
+
+  is_backslash_rule_known = false;
+  is_no_backslash_escapes = false;
+
+  if (dbms_type != CAS_CGW_DBMS_MYSQL && dbms_type != CAS_CGW_DBMS_MARIADB)
+    {
+      return;
+    }
+
+  if (!SQL_SUCCEEDED (SQLAllocHandle (SQL_HANDLE_STMT, hdbc, &hstmt)))
+    {
+      cas_log_write_and_end (0, false, "Backslash Escapes : unknown");
+      return;
+    }
+
+  if (SQL_SUCCEEDED (SQLExecDirect (hstmt, (SQLCHAR *)
+				    "SELECT FIND_IN_SET('NO_BACKSLASH_ESCAPES', @@SESSION.sql_mode)", SQL_NTS))
+      && SQL_SUCCEEDED (SQLFetch (hstmt))
+      && SQL_SUCCEEDED (SQLGetData (hstmt, 1, SQL_C_SLONG, &pos, 0, &ind)) && ind != SQL_NULL_DATA)
+    {
+      is_backslash_rule_known = true;
+      is_no_backslash_escapes = (pos > 0);
+    }
+
+  SQLFreeHandle (SQL_HANDLE_STMT, hstmt);
+
+  cas_log_write_and_end (0, false, "Backslash Escapes : %s",
+			 !is_backslash_rule_known ? "unknown" : is_no_backslash_escapes ? "no" : "yes");
+}
+
+/*
+ * cgw_get_no_backslash_escapes () - the backslash rule of the connected server
+ *   return: false when the rule is not known
+ *   no_backslash_escapes(out): true when a backslash is an ordinary character
+ */
+bool
+cgw_get_no_backslash_escapes (bool * no_backslash_escapes)
+{
+  *no_backslash_escapes = is_no_backslash_escapes;
+  return is_backslash_rule_known;
 }
 
 static bool

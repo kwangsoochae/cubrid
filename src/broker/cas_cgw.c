@@ -97,7 +97,7 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_cgw_end_tran,		/* CAS_FC_END_TRAN */
   fn_cgw_prepare,		/* CAS_FC_PREPARE */
   fn_cgw_execute,		/* CAS_FC_EXECUTE */
-  fn_not_supported,		/* CAS_FC_GET_DB_PARAMETER */
+  fn_cgw_get_db_parameter,	/* CAS_FC_GET_DB_PARAMETER */
   fn_not_supported,		/* CAS_FC_SET_DB_PARAMETER */
   fn_cgw_close_req_handle,	/* CAS_FC_CLOSE_REQ_HANDLE */
   fn_cgw_cursor,		/* CAS_FC_CURSOR */

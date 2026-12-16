@@ -700,6 +700,40 @@ fn_cgw_schema_info (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, 
   return FN_KEEP_CONN;
 }
 
+/*
+ * fn_cgw_get_db_parameter () - answer the backslash rule of the linked server
+ *   return: FN_KEEP_CONN
+ *
+ * Note: The other parameters, and a rule that is not known, stay not implemented.
+ */
+FN_RETURN
+fn_cgw_get_db_parameter (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int param_name;
+  bool no_backslash_escapes;
+
+  if (argc < 1)
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+
+  net_arg_get_int (&param_name, argv[0]);
+
+  if (param_name != CCI_PARAM_NO_BACKSLASH_ESCAPES || !cgw_get_no_backslash_escapes (&no_backslash_escapes))
+    {
+      return fn_not_supported (sock_fd, argc, argv, net_buf, req_info);
+    }
+
+  cas_log_write (0, true, "get_db_parameter no_backslash_escapes %s", no_backslash_escapes ? "true" : "false");
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  net_buf_cp_int (net_buf, no_backslash_escapes ? CCI_NO_BACKSLASH_ESCAPES_TRUE : CCI_NO_BACKSLASH_ESCAPES_FALSE, NULL);
+
+  return FN_KEEP_CONN;
+}
+
 FN_RETURN
 fn_cgw_get_db_version (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {

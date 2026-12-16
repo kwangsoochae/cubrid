@@ -145,6 +145,7 @@ extern int cgw_database_connect (T_DBMS_TYPE dbms_type, const char *connect_url,
 				 char *db_passwd);
 extern void cgw_database_disconnect (void);
 extern int cgw_is_database_connected (void);
+extern bool cgw_get_no_backslash_escapes (bool * no_backslash_escapes);
 
 // Prepare funtions
 extern int cgw_sql_prepare (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, SQLCHAR * sql_stmt);
