@@ -315,8 +315,6 @@ static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE *
 static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
 static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
-static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
-					   PT_DBLINK_INFO * dinfo);
 static PT_NODE *mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 						   PT_NODE * query_spec, bool remove_sel_list);
 static PT_NODE *mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement);
@@ -6903,58 +6901,12 @@ mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
 }
 
 /*
- * mq_dblink_drop_stale_corr_key () - drop a correlated key whose equality is gone
- *   mq_rewrite_dblink_as_subquery () picks the key before mq_rewrite runs.
- *   qo_reduce_equality_terms () may then put an outer constant into its equality.
- *   e.g. "r.id = l.id" with "l.id = 1" outside becomes "r.id = 1".
- *   A term must pass the test of mq_dblink_mark_pushed_corr_eq () and be on the key column.
- *   The mark itself does not check the column.
- *   There is one key today, so corr_key_col_names[0] is the only name to match.
- *   A key without a name is dropped, the safe side.
- */
-static void
-mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
-{
-  PT_NODE *term, *remote;
-  const char *col;
-  PT_NODE *from = statement->info.query.q.select.from;
-  UINTPTR dblink_sid = spec->info.spec.id;
-  PARSER_VARCHAR *saved_rewritten;
-  bool saved_has_where;
-
-  /* "col = ?" already in rewritten cannot be taken back. */
-  if (dinfo->corr_key_count <= 0 || dinfo->corr_sql_built)
-    {
-      return;
-    }
-
-  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
-    {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
-	{
-	  col = mq_dblink_extract_col_name (parser, remote);
-	  if (col != NULL && dinfo->corr_key_col_names[0] != NULL
-	      && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
-	    {
-	      return;
-	    }
-	}
-    }
-
-  /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
-  saved_rewritten = dinfo->rewritten;
-  saved_has_where = dinfo->rewritten_has_where;
-  mq_dblink_clear_corr_keys (parser, dinfo);
-  dinfo->rewritten = saved_rewritten;
-  dinfo->rewritten_has_where = saved_has_where;
-}
-
-/*
  * mq_dblink_push_corr_key () - push the correlated key of each DBLink spec of a SELECT
  *   parser(in): parser context
  *   select_node(in/out): the SELECT about to be planned
  *
  * Note: It runs when the SELECT is planned, after every translation of every statement kind.
+ *   So the tree it sees has the same shape for SELECT, INSERT, UPDATE, DELETE and MERGE.
  *   It appends "col = ?" to the remote SQL and flags the equality, which then stays local
  *   only as a mark (see mq_dblink_mark_pushed_corr_eq ()).
  *   A SELECT planned again keeps what the first planning set (corr_sql_built).
@@ -6962,10 +6914,11 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 void
 mq_dblink_push_corr_key (PARSER_CONTEXT * parser, PT_NODE * select_node)
 {
-  PT_NODE *spec, *dblink_table;
+  PT_NODE *spec, *dblink_table, *remote_expr, *outer_expr;
   PT_DBLINK_INFO *dinfo;
   PARSER_VARCHAR *saved_rewritten;
   bool saved_has_where;
+  const char *corr_col;
 
   if (select_node == NULL || select_node->node_type != PT_SELECT)
     {
@@ -6992,10 +6945,59 @@ mq_dblink_push_corr_key (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	}
 
       dinfo = &dblink_table->info.dblink_table;
-      if (dinfo->corr_sql_built || dinfo->corr_key_count <= 0 || dinfo->corr_key_col_names[0] == NULL)
+      if (dinfo->corr_sql_built || dinfo->corr_key_count > 0)
 	{
 	  continue;
 	}
+
+      if (mq_detect_dblink_corr_eq (parser, select_node, spec, &remote_expr, &outer_expr) != 1)
+	{
+	  continue;
+	}
+
+      corr_col = mq_dblink_extract_col_name (parser, remote_expr);
+      if (corr_col == NULL)
+	{
+	  continue;
+	}
+
+      /* Cross-codeset guard: a character key whose remote-side codeset differs
+       * from the local outer codeset must not be pushed.  The outer value is bound as
+       * a host variable in the local codeset, so a remote comparison against a
+       * different-codeset column does a wrong raw-byte comparison and silently drops
+       * rows.  Local evaluation is correct instead: the dblink fetch transcodes the
+       * remote value into the local codeset, so the IN/EXISTS/JOIN comparison runs on
+       * matching codesets.  Only a character key needs the codeset lookup below. */
+      if (PT_IS_CHAR_STRING_TYPE (outer_expr->type_enum))
+	{
+	  /* How this remote column's characters are encoded at the far end: on a
+	   * CUBRID remote the column's own codeset, on a gateway always UTF-8 - the
+	   * gateway CAS reads character data from the ODBC driver as UTF-16 and
+	   * re-encodes it to UTF-8 before it reaches the client (cgw_unicode_to_utf8 ()),
+	   * and decodes a bound value the same way.  The key value goes out as raw
+	   * local bytes, so the push is meaningful only when that encoding is the local
+	   * one; otherwise the remote compares differently encoded bytes.
+	   *
+	   * The declared codeset cannot stand in for it: remote character columns are
+	   * uniformly declared with LANG_SYS_CODESET, so it always equals outer_cs and
+	   * relying on it would disable the guard exactly when metadata is missing.
+	   *
+	   * The two "< 0" terms are defensive only.  A character column never carries a
+	   * negative codeset (a CUBRID remote reports one for every collation-bearing
+	   * type; a gateway maps every codeset-less ODBC type to CCI_U_TYPE_UNKNOWN and
+	   * refuses it in cgw_is_support_datatype ()), and outer_expr is a resolved
+	   * column reference whose collation the semantic check already matched against
+	   * the remote column. */
+	  int remote_cs = pt_dblink_get_remote_col_charset (dinfo->remote_col_list, corr_col);
+	  int outer_cs = (outer_expr->data_type != NULL) ? outer_expr->data_type->info.data_type.units : -1;
+	  if (remote_cs < 0 || outer_cs < 0 || remote_cs != outer_cs)
+	    {
+	      continue;
+	    }
+	}
+
+      dinfo->corr_key_col_names[0] = corr_col;
+      dinfo->corr_key_count = 1;
 
       /* A failed append (e.g. OOM) must not drop the non-correlated SQL already built. */
       saved_rewritten = dinfo->rewritten;
@@ -7295,12 +7297,6 @@ mq_copypush_sargable_terms (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NOD
   info.in.others_spec_list = statement->info.query.q.select.from;
   info.in.attr_list = spec->info.spec.as_attr_list;
   info.in.subquery = subquery = spec->info.spec.derived_table;
-
-  if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && subquery != NULL
-      && subquery->node_type == PT_DBLINK_TABLE)
-    {
-      mq_dblink_drop_stale_corr_key (parser, statement, spec, &subquery->info.dblink_table);
-    }
 
   push_cnt = mq_copypush_sargable_terms_helper (parser, statement, spec, subquery, &info);
 
@@ -9229,17 +9225,11 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
   PT_NODE *spec, *derived = NULL;
   PT_NODE *derived_table;
   PT_DBLINK_INFO *dinfo;
-  PT_NODE *remote_expr = NULL;
-  PT_NODE *outer_expr = NULL;
-  int ncorr;
-  bool hint_no_push;
 
   if (node->node_type != PT_SELECT)
     {
       return node;
     }
-
-  hint_no_push = (node->info.query.q.select.hint & PT_HINT_DBLINK_NO_PUSH_DOWN_SUBQ) != 0;
 
   for (spec = node->info.query.q.select.from; spec; spec = spec->next)
     {
@@ -9252,70 +9242,18 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	   * the scan query from a copy of the already-translated search condition).  The first pass pushed
 	   * the non-correlated WHERE into rewritten and consumed the local term, so mq_dblink_clear_corr_keys
 	   * below must not drop it here (details / cases in the commit message).  Snapshot before the clear
-	   * (corr count taken before it is zeroed); restored after correlated detection. */
+	   * (corr count taken before it is zeroed); restored below. */
 	  PARSER_VARCHAR *saved_rewritten = dinfo->rewritten;
 	  bool saved_has_where = dinfo->rewritten_has_where;
 	  int saved_corr_key_count = dinfo->corr_key_count;
 
 	  mq_dblink_clear_corr_keys (parser, dinfo);
 
-	  /* comment out this block to disable correlated push-down */
-	  if (!hint_no_push)
-	    {
-	      ncorr = mq_detect_dblink_corr_eq (parser, node, spec, &remote_expr, &outer_expr);
-	      if (ncorr == 1)
-		{
-		  const char *corr_col = mq_dblink_extract_col_name (parser, remote_expr);
-
-		  /* Cross-codeset guard: a character key whose remote-side codeset differs
-		   * from the local outer codeset must not be pushed.  The outer value is bound as
-		   * a host variable in the local codeset, so a remote comparison against a
-		   * different-codeset column does a wrong raw-byte comparison and silently drops
-		   * rows.  Local evaluation is correct instead: the dblink fetch transcodes the
-		   * remote value into the local codeset, so the IN/EXISTS/JOIN comparison runs on
-		   * matching codesets.  Only a character key needs the codeset lookup below. */
-		  bool cross_codeset = false;
-		  if (PT_IS_CHAR_STRING_TYPE (outer_expr->type_enum))
-		    {
-		      /* How this remote column's characters are encoded at the far end: on a
-		       * CUBRID remote the column's own codeset, on a gateway always UTF-8 - the
-		       * gateway CAS reads character data from the ODBC driver as UTF-16 and
-		       * re-encodes it to UTF-8 before it reaches the client (cgw_unicode_to_utf8 ()),
-		       * and decodes a bound value the same way.  The key value goes out as raw
-		       * local bytes, so the push is meaningful only when that encoding is the local
-		       * one; otherwise the remote compares differently encoded bytes.
-		       *
-		       * The declared codeset cannot stand in for it: remote character columns are
-		       * uniformly declared with LANG_SYS_CODESET, so it always equals outer_cs and
-		       * relying on it would disable the guard exactly when metadata is missing.
-		       *
-		       * The two "< 0" terms are defensive only.  A character column never carries a
-		       * negative codeset (a CUBRID remote reports one for every collation-bearing
-		       * type; a gateway maps every codeset-less ODBC type to CCI_U_TYPE_UNKNOWN and
-		       * refuses it in cgw_is_support_datatype ()), and outer_expr is a resolved
-		       * column reference whose collation the semantic check already matched against
-		       * the remote column. */
-		      int remote_cs = pt_dblink_get_remote_col_charset (dinfo->remote_col_list, corr_col);
-		      int outer_cs = (outer_expr->data_type != NULL) ? outer_expr->data_type->info.data_type.units : -1;
-		      cross_codeset = (remote_cs < 0 || outer_cs < 0 || remote_cs != outer_cs);
-		    }
-
-		  if (corr_col != NULL && !cross_codeset)
-		    {
-		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
-		      dinfo->corr_key_count++;
-		    }
-		  /* else: cross-codeset key, or no column name -> leave keys cleared (already
-		   * done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
-		}
-	    }
-
 	  /* Restore the snapshotted non-correlated base (invariant: saved_corr_key_count == 0, i.e. it has
-	   * no "col = ?" appended yet).  If this pass detects a correlated key, mq_dblink_append_corr_pred_sql
-	   * (later, when the SELECT is planned) appends " AND col = ?" to it - so the mixed case ends up correct too.
+	   * no "col = ?" appended yet).  When the SELECT is planned, mq_dblink_push_corr_key () picks the key
+	   * and appends " AND col = ?" to it - so the mixed case ends up correct too.
 	   * A base that already carried the key (saved_corr_key_count > 0) is left to be rebuilt; that path
-	   * is not reached by DML today (see commit message).  After the detection block so an OOM re-clear
-	   * inside it cannot drop the restored value. */
+	   * is not reached by DML today (see commit message). */
 
 	  /* The residual "left to be rebuilt" path (a finalized non-correlated WHERE that already carried a
 	   * correlated key on the first pass) would silently drop that WHERE.  DML does not reach it today;
