@@ -5373,24 +5373,6 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
 
       query->info.dblink_table.rewritten = rewritten;
 
-      /* Mixed path (non-corr + corr both active): pt_copypush_terms just built rewritten with
-       * "SELECT * FROM (...) cublink WHERE non_corr_pred".  Append corr pred as "AND col = ?".
-       * Pure-corr path (no non-corr terms): handled in mq_copypush_sargable_terms_helper. */
-      if (query->info.dblink_table.corr_key_count > 0 && query->info.dblink_table.corr_key_col_names[0] != NULL)
-	{
-	  /* Save the non-corr push-down SQL: a corr-append failure (e.g. OOM) must not discard it,
-	   * since mq_dblink_clear_corr_keys resets rewritten to NULL (which would fall back to a full
-	   * table scan and lose the already-built non-corr predicate). */
-	  PARSER_VARCHAR *saved_rewritten = query->info.dblink_table.rewritten;
-	  bool saved_has_where = query->info.dblink_table.rewritten_has_where;
-	  if (!mq_dblink_append_corr_pred_sql (parser, &query->info.dblink_table))
-	    {
-	      mq_dblink_clear_corr_keys (parser, &query->info.dblink_table);
-	      query->info.dblink_table.rewritten = saved_rewritten;
-	      query->info.dblink_table.rewritten_has_where = saved_has_where;
-	    }
-	}
-
       parser->custom_print = save_custom;
 
 #if 0
@@ -6819,12 +6801,9 @@ mq_dblink_build_rewritten_base_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di
   return v;
 }
 
-/* Append corr pred ("col = ?") to di->rewritten.  Called from two sites:
- *  (1) pt_copypush_terms [mixed path]: non-corr terms were pushed, rewritten != NULL
- *      → appends "AND col = ?" to the already-present WHERE clause.
- *  (2) mq_copypush_sargable_terms_helper [pure-corr path]: no non-corr terms pushed
- *      → builds "SELECT * FROM (...) cublink WHERE col = ?" from scratch.
- * di->rewritten != NULL → appends AND.  di->rewritten == NULL → builds base SQL + WHERE.
+/* Append corr pred ("col = ?") to di->rewritten.  Called from mq_dblink_push_corr_key ().
+ * Non-correlated terms already pushed, rewritten != NULL → appends "AND col = ?" (or " WHERE ").
+ * None pushed, rewritten == NULL → builds "SELECT * FROM (...) cublink WHERE col = ?".
  *
  * TODO: Column name is appended unquoted.  Quoting makes identifiers case-sensitive, but
  *       unquoted identifiers are normalized differently by DB (Oracle: uppercase, CUBRID/PostgreSQL:
@@ -6968,6 +6947,69 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
   mq_dblink_clear_corr_keys (parser, dinfo);
   dinfo->rewritten = saved_rewritten;
   dinfo->rewritten_has_where = saved_has_where;
+}
+
+/*
+ * mq_dblink_push_corr_key () - push the correlated key of each DBLink spec of a SELECT
+ *   parser(in): parser context
+ *   select_node(in/out): the SELECT about to be planned
+ *
+ * Note: It runs when the SELECT is planned, after every translation of every statement kind.
+ *   It appends "col = ?" to the remote SQL and flags the equality, which then stays local
+ *   only as a mark (see mq_dblink_mark_pushed_corr_eq ()).
+ *   A SELECT planned again keeps what the first planning set (corr_sql_built).
+ */
+void
+mq_dblink_push_corr_key (PARSER_CONTEXT * parser, PT_NODE * select_node)
+{
+  PT_NODE *spec, *dblink_table;
+  PT_DBLINK_INFO *dinfo;
+  PARSER_VARCHAR *saved_rewritten;
+  bool saved_has_where;
+
+  if (select_node == NULL || select_node->node_type != PT_SELECT)
+    {
+      return;
+    }
+
+  /* The hints and the hierarchical query stop the push as they stop the copy-push of other terms. */
+  if (select_node->info.query.q.select.hint & (PT_HINT_DBLINK_NO_PUSH_DOWN_SUBQ | PT_HINT_NO_PUSH_PRED))
+    {
+      return;
+    }
+  if (select_node->info.query.q.select.connect_by != NULL)
+    {
+      return;
+    }
+
+  for (spec = select_node->info.query.q.select.from; spec != NULL; spec = spec->next)
+    {
+      dblink_table = spec->info.spec.derived_table;
+      if (spec->info.spec.derived_table_type != PT_DERIVED_DBLINK_TABLE || dblink_table == NULL
+	  || dblink_table->node_type != PT_DBLINK_TABLE)
+	{
+	  continue;
+	}
+
+      dinfo = &dblink_table->info.dblink_table;
+      if (dinfo->corr_sql_built || dinfo->corr_key_count <= 0 || dinfo->corr_key_col_names[0] == NULL)
+	{
+	  continue;
+	}
+
+      /* A failed append (e.g. OOM) must not drop the non-correlated SQL already built. */
+      saved_rewritten = dinfo->rewritten;
+      saved_has_where = dinfo->rewritten_has_where;
+      if (!mq_dblink_append_corr_pred_sql (parser, dinfo))
+	{
+	  mq_dblink_clear_corr_keys (parser, dinfo);
+	  dinfo->rewritten = saved_rewritten;
+	  dinfo->rewritten_has_where = saved_has_where;
+	  continue;
+	}
+
+      mq_dblink_mark_pushed_corr_eq (select_node, spec);
+    }
 }
 
 /*
@@ -7228,27 +7270,6 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 
       /* free alloced */
       parser_free_tree (parser, push_term_list);
-    }
-  /* Pure-corr DBLink: no non-corr pushable terms found, but corr push-down is active.
-   * Finalize conn_sql here so pt_to_dblink_table_spec_list only reads the completed string. */
-  else if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE
-	   && subquery != NULL
-	   && subquery->info.dblink_table.corr_key_count > 0 && !subquery->info.dblink_table.corr_sql_built)
-    {
-      if (!mq_dblink_append_corr_pred_sql (parser, &subquery->info.dblink_table))
-	{
-	  mq_dblink_clear_corr_keys (parser, &subquery->info.dblink_table);
-	}
-    }
-
-  /* Corr push-down finalized on either path (mixed via pt_copypush_terms, pure-corr above):
-   * the corr equality now runs on the remote side only.  Flag it so access_pred generation
-   * and the plan-dump printers can exclude it.  When the push failed (corr_sql_built ==
-   * false), the term is left unflagged for the local-evaluation fallback. */
-  if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && subquery != NULL
-      && subquery->node_type == PT_DBLINK_TABLE && subquery->info.dblink_table.corr_sql_built)
-    {
-      mq_dblink_mark_pushed_corr_eq (statement, spec);
     }
 
   return push_cnt;
@@ -9291,7 +9312,7 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 
 	  /* Restore the snapshotted non-correlated base (invariant: saved_corr_key_count == 0, i.e. it has
 	   * no "col = ?" appended yet).  If this pass detects a correlated key, mq_dblink_append_corr_pred_sql
-	   * (later, in mq_rewrite) appends " AND col = ?" to it - so the mixed case ends up correct too.
+	   * (later, when the SELECT is planned) appends " AND col = ?" to it - so the mixed case ends up correct too.
 	   * A base that already carried the key (saved_corr_key_count > 0) is left to be rebuilt; that path
 	   * is not reached by DML today (see commit message).  After the detection block so an OOM re-clear
 	   * inside it cannot drop the restored value. */
@@ -9317,6 +9338,12 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	    }
 
 	  derived->info.query.is_subquery = PT_IS_SUBQUERY;
+	  /* mq_dblink_push_corr_key () reads the hint on the SELECT that holds the DBLink spec.
+	   * That is this wrapper when it is not merged back. */
+	  if (derived->node_type == PT_SELECT)
+	    {
+	      derived->info.query.q.select.hint |= (node->info.query.q.select.hint & PT_HINT_DBLINK_NO_PUSH_DOWN_SUBQ);
+	    }
 	  spec->info.spec.derived_table = derived;
 	  spec->info.spec.derived_table_type = PT_IS_SUBQUERY;
 	}

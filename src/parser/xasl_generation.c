@@ -24631,6 +24631,9 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
   /* let the index-based MIN/MAX scan skip NULL keys of the ordering column (CBRD-24890) */
   pt_add_null_filter_for_min_max_opt (parser, select_node);
 
+  /* the correlated key of a DBLink spec is pushed on the tree every statement kind plans */
+  mq_dblink_push_corr_key (parser, select_node);
+
   /* Check for join, path expr, and index optimizations */
   plan = qo_optimize_query (parser, select_node);
 
