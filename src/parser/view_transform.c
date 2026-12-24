@@ -9238,35 +9238,16 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	{
 	  dinfo = &derived_table->info.dblink_table;
 
+	  /* The key is set only when the SELECT is planned, after every translation. */
+	  assert (dinfo->corr_key_count == 0 && !dinfo->corr_sql_built);
+
 	  /* UPDATE/DELETE re-translate their WHERE subquery (pt_to_delete_xasl / pt_to_update_xasl build
 	   * the scan query from a copy of the already-translated search condition).  The first pass pushed
-	   * the non-correlated WHERE into rewritten and consumed the local term, so mq_dblink_clear_corr_keys
-	   * below must not drop it here (details / cases in the commit message).  Snapshot before the clear
-	   * (corr count taken before it is zeroed); restored below. */
-	  PARSER_VARCHAR *saved_rewritten = dinfo->rewritten;
-	  bool saved_has_where = dinfo->rewritten_has_where;
-	  int saved_corr_key_count = dinfo->corr_key_count;
-
-	  mq_dblink_clear_corr_keys (parser, dinfo);
-
-	  /* Restore the snapshotted non-correlated base (invariant: saved_corr_key_count == 0, i.e. it has
-	   * no "col = ?" appended yet).  When the SELECT is planned, mq_dblink_push_corr_key () picks the key
-	   * and appends " AND col = ?" to it - so the mixed case ends up correct too.
-	   * A base that already carried the key (saved_corr_key_count > 0) is left to be rebuilt; that path
-	   * is not reached by DML today (see commit message). */
-
-	  /* The residual "left to be rebuilt" path (a finalized non-correlated WHERE that already carried a
-	   * correlated key on the first pass) would silently drop that WHERE.  DML does not reach it today;
-	   * assert it in debug so a future path that does is caught rather than producing a wrong result. */
-	  assert (!(saved_rewritten != NULL && saved_has_where && saved_corr_key_count > 0));
-
-	  if (saved_rewritten != NULL && saved_has_where && saved_corr_key_count == 0)
+	   * the non-correlated WHERE into rewritten and consumed the local term, so keep it.  The correlated
+	   * key is not set here: mq_dblink_push_corr_key () picks it when the SELECT is planned. */
+	  if (dinfo->rewritten != NULL && !dinfo->rewritten_has_where)
 	    {
-	      dinfo->rewritten = saved_rewritten;
-	      /* Restore rewritten_has_where as a snapshot/restore pair so the flag never diverges from the
-	       * restored string, independent of what mq_dblink_clear_corr_keys resets (today a no-op since
-	       * clear leaves rewritten_has_where untouched). */
-	      dinfo->rewritten_has_where = saved_has_where;
+	      dinfo->rewritten = NULL;
 	    }
 
 	  derived = mq_rewrite_dblink_as_derived (parser, derived_table);
