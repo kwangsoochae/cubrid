@@ -6616,7 +6616,7 @@ mq_dblink_corr_is_inst_num_term (PARSER_CONTEXT * parser, PT_NODE * term, PT_NOD
  *     1   : exactly one remote=outer PT_EQ found; *remote_out and *outer_out are set
  *     0   : no correlated equality found
  *     -1  : not applicable (host var, OR/NOT, query block, outer ref without corr eq, etc.)
- *     >=2 : more than one correlated equality (not yet supported; remote_out/outer_out cleared)
+ *     >=2 : more than one distinct correlated equality (not yet supported; remote_out/outer_out cleared)
  *
  *   A LIMIT or ROWNUM term is skipped and does not decide the return value, see mq_dblink_corr_is_inst_num_term ().
  */
@@ -6624,7 +6624,7 @@ static int
 mq_detect_dblink_corr_eq (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * dblink_spec,
 			  PT_NODE ** remote_out, PT_NODE ** outer_out)
 {
-  PT_NODE *where, *term;
+  PT_NODE *where, *term, *remote, *outer;
   bool forbidden;
   UINTPTR dblink_sid;
   int corr_eq_count;
@@ -6685,9 +6685,21 @@ mq_detect_dblink_corr_eq (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE *
 
       if (!forbidden)
 	{
-	  if (mq_dblink_is_corr_eq (term, dblink_sid, subquery_from, remote_out, outer_out))
+	  if (mq_dblink_is_corr_eq (term, dblink_sid, subquery_from, &remote, &outer))
 	    {
-	      corr_eq_count++;
+	      /* The same equality met again counts once.  A subquery with ORDER BY and LIMIT
+	       * is wrapped again when it is planned and then carries its equality twice. */
+	      if (corr_eq_count == 0)
+		{
+		  *remote_out = remote;
+		  *outer_out = outer;
+		  corr_eq_count = 1;
+		}
+	      else if (pt_check_path_eq (parser, remote, *remote_out) != 0
+		       || pt_check_path_eq (parser, outer, *outer_out) != 0)
+		{
+		  corr_eq_count++;
+		}
 	    }
 	  else if (mq_dblink_corr_term_has_outer_ref (parser, term, subquery_from))
 	    {
